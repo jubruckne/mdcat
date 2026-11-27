@@ -234,11 +234,12 @@ In this case remote images render as hyperlinks.
     the viewer. Local UTF-8 text and source files are supported, with syntax highlighting
     for recognized source languages. Web links are not launched.
 +
-    Valid JSON files and complete JSON documents piped into `mdcat` use a
+    Valid JSON files and piped JSON documents or JSON Lines use a
     structured view with distinct key and value colors and
     compact object/array `(count)` annotations. Up/Down or j/k selects rows; Enter/Space or clicking a
     container toggles folding. Left collapses or selects a parent; Right expands.
-    c folds nested containers; e expands all. Backspace returns to the parent document.
+    c folds nested containers; e expands all. Piped JSON Lines records start
+    collapsed, and c folds them again. Backspace returns to the parent document.
     Field order, duplicate keys, and value tokens are preserved. Tab includes links
     inside folded sections. Invalid JSON and source-line links use source text.
     Text (.txt) and log (.log) files also render complete JSON objects and arrays

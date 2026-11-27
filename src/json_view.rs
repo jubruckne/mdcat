@@ -40,10 +40,36 @@ pub struct JsonView {
     collapsed: HashSet<usize>,
     pub cursor: usize,
     initial_layout_pending: bool,
+    collapse_roots: bool,
 }
 
 impl JsonView {
     pub fn parse(source: &str) -> Option<Self> {
+        let mut view = Self::empty(false);
+        view.nodes = Self::parse_nodes(source)?;
+        view.roots.push(0);
+        view.rebuild(0);
+        Some(view)
+    }
+
+    /// Recognize a stream with one complete JSON value on each nonblank line.
+    pub fn parse_lines(source: &str) -> Option<Self> {
+        let mut view = Self::empty(true);
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            if !line.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+                view.add_fragment(Self::parse_nodes(line)?, offset);
+            }
+            offset += line.len();
+        }
+        if view.roots.is_empty() {
+            return None;
+        }
+        view.fold_all(true);
+        Some(view)
+    }
+
+    fn parse_nodes(source: &str) -> Option<Vec<Node>> {
         // Bound the recursive tree builder independently of serde's iterative skip parser.
         let (mut depth, mut string, mut escape) = (0usize, false, false);
         for byte in source.bytes() {
@@ -77,30 +103,50 @@ impl JsonView {
             nodes: Vec::new(),
         };
         parser.node(None);
-        let mut view = Self {
-            nodes: parser.nodes,
-            roots: vec![0],
+        Some(parser.nodes)
+    }
+
+    fn empty(collapse_roots: bool) -> Self {
+        Self {
+            nodes: Vec::new(),
+            roots: Vec::new(),
             rows: Vec::new(),
             collapsed: HashSet::new(),
             cursor: 0,
-            initial_layout_pending: true,
-        };
-        view.rebuild(0);
-        Some(view)
+            initial_layout_pending: !collapse_roots,
+            collapse_roots,
+        }
+    }
+
+    fn add_fragment(&mut self, nodes: Vec<Node>, start: usize) {
+        let base = self.nodes.len();
+        self.roots.push(base);
+        self.nodes.extend(nodes.into_iter().map(|mut node| {
+            node.range = node.range.start + start..node.range.end + start;
+            node.parent = node.parent.map(|id| id + base);
+            match &mut node.kind {
+                Kind::Object(members) => {
+                    for (key, id) in members {
+                        *key = key.start + start..key.end + start;
+                        *id += base;
+                    }
+                }
+                Kind::Array(items) => {
+                    for id in items {
+                        *id += base;
+                    }
+                }
+                _ => {}
+            }
+            node
+        }));
     }
 
     /// Recognize complete, line-delimited JSON containers in otherwise literal text.
     /// Requiring a container at the start of a line avoids interpreting ordinary
     /// numbers, quoted prose, or bracketed log prefixes as JSON values.
     pub fn parse_embedded(source: &str) -> Option<Self> {
-        let mut view = Self {
-            nodes: Vec::new(),
-            roots: Vec::new(),
-            rows: Vec::new(),
-            collapsed: HashSet::new(),
-            cursor: 0,
-            initial_layout_pending: true,
-        };
+        let mut view = Self::empty(false);
         let mut offset = 0;
         let mut found = false;
         while offset < source.len() {
@@ -117,7 +163,7 @@ impl JsonView {
                     let tail = &source[end..];
                     let tail_end = tail.find('\n').unwrap_or(tail.len());
                     if tail[..tail_end].trim().is_empty() {
-                        Self::parse(&source[start..end]).map(|json| (json, end + tail_end))
+                        Self::parse_nodes(&source[start..end]).map(|nodes| (nodes, end + tail_end))
                     } else {
                         None
                     }
@@ -127,28 +173,8 @@ impl JsonView {
             } else {
                 None
             };
-            if let Some((json, end)) = fragment {
-                let base = view.nodes.len();
-                view.roots.push(base);
-                for mut node in json.nodes {
-                    node.range = node.range.start + start..node.range.end + start;
-                    node.parent = node.parent.map(|id| id + base);
-                    match &mut node.kind {
-                        Kind::Object(members) => {
-                            for (key, id) in members {
-                                *key = key.start + start..key.end + start;
-                                *id += base;
-                            }
-                        }
-                        Kind::Array(items) => {
-                            for id in items {
-                                *id += base;
-                            }
-                        }
-                        _ => {}
-                    }
-                    view.nodes.push(node);
-                }
+            if let Some((nodes, end)) = fragment {
+                view.add_fragment(nodes, start);
                 offset = end;
                 found = true;
             } else {
@@ -293,9 +319,18 @@ impl JsonView {
     }
 
     pub fn fold_all(&mut self, collapse: bool) {
-        let selected = self.rows[self.cursor].node;
+        let mut selected = self.rows.get(self.cursor).map_or(0, |row| row.node);
         self.collapsed.clear();
-        if collapse {
+        if collapse && self.collapse_roots {
+            for &root in &self.roots {
+                if self.count(root).is_some_and(|count| count > 0) {
+                    self.collapsed.insert(root);
+                }
+            }
+            while let Some(parent) = self.nodes[selected].parent {
+                selected = parent;
+            }
+        } else if collapse {
             // Keep the root open so its fields remain discoverable.
             for node in 0..self.nodes.len() {
                 if self.nodes[node].parent.is_some()
@@ -683,6 +718,24 @@ mod tests {
         let source = r#"{"\uD800":"example.py","other":"\uDFFF"}"#;
         let view = JsonView::parse(source).unwrap();
         assert_eq!(view.strings(source), ["other", "example.py"]);
+    }
+
+    #[test]
+    fn json_lines_fold_independently_and_preserve_source_tokens() {
+        let source = " {\"key\":\"first\",\"evidence\":[1e+02]}\r\n\n{\"key\":\"second\",\"evidence\":[true]}\nnull";
+        let mut view = JsonView::parse_lines(source).unwrap();
+        assert_eq!(view.row_count(), 3);
+        assert!(content(&view, source).contains("\"key\": \"second\""));
+        assert!(!content(&view, source).contains("1e+02"));
+        assert!(view.toggle(0));
+        assert!(content(&view, source).contains("1e+02"));
+        assert!(!content(&view, source).contains("true"));
+        view.select_row(2);
+        view.fold_all(true);
+        assert_eq!(view.row_count(), 3);
+        assert_eq!(view.cursor, 0);
+        view.fold_all(false);
+        assert!(content(&view, source).contains("true"));
     }
 
     #[test]

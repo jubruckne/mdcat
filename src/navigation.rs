@@ -259,7 +259,10 @@ impl Document {
             json.select_row(0);
             json.toggle(0);
             Some(json)
-        } else if extension == "json" || detect_json {
+        } else if detect_json {
+            crate::json_view::JsonView::parse(&source)
+                .or_else(|| crate::json_view::JsonView::parse_lines(&source))
+        } else if extension == "json" {
             crate::json_view::JsonView::parse(&source)
         } else if matches!(extension.as_str(), "txt" | "log") {
             crate::json_view::JsonView::parse_embedded(&source)
@@ -860,9 +863,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stdin_detects_complete_json_and_falls_back_to_markdown() {
+    fn stdin_detects_json_and_json_lines_and_falls_back_to_markdown() {
         let dir = tempfile::tempdir().unwrap();
-        for source in ["  {\n  \"items\": [1, 2]\n}\n", " [1, 2]\n", "42\n"] {
+        for source in [
+            "  {\n  \"items\": [1, 2]\n}\n",
+            " [1, 2]\n",
+            "42\n",
+            "{\"key\":\"frontend/1#1803\"}\n{\"key\":\"frontend/1#1804\"}\n",
+        ] {
             let document =
                 Document::from_stdin(dir.path(), source.into(), Default::default()).unwrap();
             assert!(document.json.is_some(), "{source:?}");
@@ -873,7 +881,9 @@ mod tests {
         for source in [
             "# Markdown\n",
             "{\"items\":",
-            "{}\n[]\n",
+            "{}\n{\"items\":\n",
+            "{}\n# Markdown\n",
+            "{} []\n",
             "{} trailing text",
         ] {
             let document =
