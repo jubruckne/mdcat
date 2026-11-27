@@ -169,7 +169,8 @@ Web links are not launched.
 Use an ordinary click, without Command, so Ghostty passes it to mdcat.
 The normal less pager keeps its existing behavior.
 
-JSON files use a structured view with distinct colors for keys, strings, numbers,
+JSON files and complete JSON documents piped into `mdcat` (for example, `./make_json | mdcat`)
+use a structured view with distinct colors for keys, strings, numbers,
 and literals. Collapsed objects preview an identifying or first string-valued property, while collapsed
 arrays show their element count inside brackets. Open arrays show a count when they have at least
 ten elements. If the expanded tree exceeds

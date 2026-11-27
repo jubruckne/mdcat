@@ -79,11 +79,7 @@ pub fn run(
     let working_directory = std::env::current_dir()?;
     let (mut document, initial_line) = if let Some(source) = piped_source {
         (
-            crate::navigation::Document::from_source(
-                working_directory.join("stdin.md"),
-                source,
-                options,
-            )?,
+            crate::navigation::Document::from_stdin(&working_directory, source, options)?,
             None,
         )
     } else {

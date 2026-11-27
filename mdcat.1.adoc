@@ -114,7 +114,8 @@ In this case remote images render as hyperlinks.
 
 --analyzer, --browse::
     Open exactly one FILE in the built-in Ratatui/Crossterm Markdown viewer.
-    Requires interactive standard input and output; stdin documents are not supported.
+    Requires a terminal on stdout and for keyboard input. On Unix, piped stdin is
+    supported and keyboard input is read from the terminal.
     Overrides configured pagination and cannot be combined with `--paginate`, `--no-pager`,
     or `--watch`. Images use text fallbacks. The viewer has its own border and status bar.
     Arrow keys or j/k scroll, Page Up/Page Down or b/Space move by a page,
@@ -233,7 +234,8 @@ In this case remote images render as hyperlinks.
     the viewer. Local UTF-8 text and source files are supported, with syntax highlighting
     for recognized source languages. Web links are not launched.
 +
-    Valid JSON files use a structured view with distinct key and value colors and
+    Valid JSON files and complete JSON documents piped into `mdcat` use a
+    structured view with distinct key and value colors and
     compact object/array `(count)` annotations. Up/Down or j/k selects rows; Enter/Space or clicking a
     container toggles folding. Left collapses or selects a parent; Right expands.
     c folds nested containers; e expands all. Backspace returns to the parent document.

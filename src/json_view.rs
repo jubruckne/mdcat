@@ -69,7 +69,7 @@ impl JsonView {
                 }
             }
         }
-        // Validate without building a map, which would discard duplicate fields.
+        // Validate the structure without building a map, which would discard duplicate fields.
         serde_json::from_str::<serde::de::IgnoredAny>(source).ok()?;
         let mut parser = Parser {
             source: source.as_bytes(),
@@ -344,18 +344,16 @@ impl JsonView {
             if matches!(node.kind, Kind::Text) {
                 strings.push(source[node.range.clone()].to_owned());
             }
+            // The structural parser accepts Unicode escapes that may not decode to UTF-8.
             if matches!(node.kind, Kind::String) {
-                strings.push(
-                    serde_json::from_str(&source[node.range.clone()])
-                        .expect("validated JSON string"),
-                );
+                if let Ok(string) = serde_json::from_str::<String>(&source[node.range.clone()]) {
+                    strings.push(string);
+                }
             }
             if let Kind::Object(members) = &node.kind {
-                for (key, _) in members {
-                    strings.push(
-                        serde_json::from_str(&source[key.clone()]).expect("validated JSON key"),
-                    );
-                }
+                strings.extend(members.iter().filter_map(|(key, _)| {
+                    serde_json::from_str::<String>(&source[key.clone()]).ok()
+                }));
             }
         }
         strings
@@ -678,6 +676,13 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn strings_skip_unpaired_surrogates() {
+        let source = r#"{"\uD800":"example.py","other":"\uDFFF"}"#;
+        let view = JsonView::parse(source).unwrap();
+        assert_eq!(view.strings(source), ["other", "example.py"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Local document loading and destination resolution for the built-in viewer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use pulldown_cmark_mdcat::{expand_tabs, Environment};
@@ -213,10 +213,27 @@ impl Document {
 
     pub fn from_source(
         path: PathBuf,
-        mut source: String,
+        source: String,
         options: mdcat::RenderOptions,
     ) -> Result<Self> {
-        let extension = path
+        Self::from_input(path, source, options, false)
+    }
+
+    pub fn from_stdin(
+        directory: &Path,
+        source: String,
+        options: mdcat::RenderOptions,
+    ) -> Result<Self> {
+        Self::from_input(directory.join("stdin.md"), source, options, true)
+    }
+
+    fn from_input(
+        mut path: PathBuf,
+        mut source: String,
+        options: mdcat::RenderOptions,
+        detect_json: bool,
+    ) -> Result<Self> {
+        let mut extension = path
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("")
@@ -242,13 +259,17 @@ impl Document {
             json.select_row(0);
             json.toggle(0);
             Some(json)
-        } else if extension == "json" {
+        } else if extension == "json" || detect_json {
             crate::json_view::JsonView::parse(&source)
         } else if matches!(extension.as_str(), "txt" | "log") {
             crate::json_view::JsonView::parse_embedded(&source)
         } else {
             None
         };
+        if detect_json && json.is_some() {
+            path.set_extension("json");
+            extension = "json".to_owned();
+        }
         let markdown =
             ["md", "markdown", "mdown", "mkd", "mkdn", "gguf"].contains(&extension.as_str());
         let language = if markdown {
@@ -837,6 +858,32 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_detects_complete_json_and_falls_back_to_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        for source in ["  {\n  \"items\": [1, 2]\n}\n", " [1, 2]\n", "42\n"] {
+            let document =
+                Document::from_stdin(dir.path(), source.into(), Default::default()).unwrap();
+            assert!(document.json.is_some(), "{source:?}");
+            assert_eq!(document.language.as_deref(), Some("json"));
+            assert_eq!(document.path, dir.path().join("stdin.json"));
+            assert_eq!(document.source, source);
+        }
+        for source in [
+            "# Markdown\n",
+            "{\"items\":",
+            "{}\n[]\n",
+            "{} trailing text",
+        ] {
+            let document =
+                Document::from_stdin(dir.path(), source.into(), Default::default()).unwrap();
+            assert!(document.json.is_none(), "{source:?}");
+            assert!(document.language.is_none());
+            assert_eq!(document.path, dir.path().join("stdin.md"));
+            assert_eq!(document.input, source);
+        }
+    }
 
     #[test]
     fn gguf_tensor_open_retains_resolved_model_path() {
