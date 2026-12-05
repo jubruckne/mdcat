@@ -1,52 +1,27 @@
 //! Read GGUF metadata and tensor descriptors without loading tensor payloads.
 use anyhow::{Context, Result};
-use std::{fs::File, io::Read, path::Path, sync::Arc};
+use std::{fs::File, path::Path, sync::Arc};
 
-// Own the mapping so GGUFContainer can consume a boxed reader without copying it.
-struct MappedReader {
-    mapping: Arc<memmap2::Mmap>,
-    position: usize,
-}
-impl Read for MappedReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let remaining = &self.mapping[self.position..];
-        let count = out.len().min(remaining.len());
-        out[..count].copy_from_slice(&remaining[..count]);
-        self.position += count;
-        Ok(count)
-    }
-}
+mod header;
+
+use header::Header;
 
 #[allow(unsafe_code)]
-fn open_model(path: &Path) -> Result<(gguf_rs::GGUFModel, Arc<memmap2::Mmap>, bool)> {
+fn open_model(path: &Path) -> Result<(Header, Arc<memmap2::Mmap>)> {
     let file =
         File::open(path).with_context(|| format!("Could not open GGUF file {}", path.display()))?;
-    // Model files must remain unchanged during this short descriptor read.
+    // As with tensor payloads, the file must remain unchanged while mapped.
     let mapping = Arc::new(unsafe { memmap2::Mmap::map(&file) }.context("Failed to map GGUF")?);
-    let order = match mapping.get(..4) {
-        Some(b"GGUF") => gguf_rs::ByteOrder::LE,
-        Some(b"FUGG") => gguf_rs::ByteOrder::BE,
-        _ => anyhow::bail!("Invalid GGUF magic"),
-    };
-    let mut container = gguf_rs::GGUFContainer::new(
-        order,
-        Box::new(MappedReader {
-            mapping: Arc::clone(&mapping),
-            position: 4,
-        }),
-        u64::MAX,
-    );
-    let model = container.decode().context("Failed to read GGUF")?;
-    let little = &mapping[..4] == b"GGUF";
-    Ok((model, mapping, little))
+    let header = Header::read(&mapping).context("Failed to read GGUF")?;
+    Ok((header, mapping))
 }
 
 /// Render GGUF metadata and tensor descriptors as Markdown.
 pub fn render(path: &Path) -> Result<String> {
-    let (model, _, _) = open_model(path)?;
+    let (model, _) = open_model(path)?;
     let mut out =
         String::from("| Tensor | Shape | Type | Size (bytes) |\n| --- | ---: | --- | ---: |\n");
-    for (index, tensor) in model.tensors().iter().enumerate() {
+    for (index, tensor) in model.tensors.iter().enumerate() {
         let name = tensor
             .name
             .replace('\\', "\\\\")
@@ -59,14 +34,19 @@ pub fn render(path: &Path) -> Result<String> {
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join(" × ");
-        let kind = gguf_rs::GGMLType::try_from(tensor.kind)?;
-        let size = grouped_size(tensor_size(tensor.kind, &tensor.shape)?);
+        let (kind, size) = match tensor_format(tensor.kind) {
+            Some((name, block, bytes)) => (
+                name.to_owned(),
+                grouped_size(tensor_size(block, bytes, &tensor.shape)?),
+            ),
+            None => (format!("Unknown ({})", tensor.kind), "—".to_owned()),
+        };
         out.push_str(&format!(
             "| [{name}](mdcat-tensor:{index}) | {shape} | {kind} | {size} |\n"
         ));
     }
     out.push_str("\n## Metadata\n\n```json\n");
-    out.push_str(&serde_json::to_string_pretty(model.metadata())?);
+    out.push_str(&serde_json::to_string_pretty(&model.metadata)?);
     out.push_str("\n```\n");
     Ok(out)
 }
@@ -83,41 +63,48 @@ fn grouped_size(size: u64) -> String {
     result
 }
 
-// gguf-rs 0.1.8 uses incorrect block geometry for several types, including
-// MXFP4 and scalar integers. Use GGML's storage geometry for display sizes.
-// https://github.com/ggml-org/ggml/blob/master/src/ggml-common.h
-fn tensor_size(kind: u32, shape: &[u64]) -> Result<u64> {
-    let (block, bytes): (u64, u64) = match kind {
-        0 => (1, 4),
-        1 | 30 => (1, 2),
-        2 | 20 => (32, 18),
-        3 => (32, 20),
-        6 => (32, 22),
-        7 => (32, 24),
-        8 => (32, 34),
-        9 => (32, 36),
-        10 => (256, 84),
-        11 | 21 => (256, 110),
-        12 => (256, 144),
-        13 => (256, 176),
-        14 => (256, 210),
-        15 => (256, 292),
-        16 => (256, 66),
-        17 => (256, 74),
-        18 => (256, 98),
-        19 => (256, 50),
-        22 => (256, 82),
-        23 => (256, 136),
-        24 => (1, 1),
-        25 => (1, 2),
-        26 => (1, 4),
-        27 | 28 => (1, 8),
-        29 => (256, 56),
-        34 => (256, 54),
-        35 => (256, 66),
-        39 => (32, 17),
-        _ => anyhow::bail!("Unsupported GGUF tensor type: {kind}"),
-    };
+// GGML storage layout, in elements and bytes per block.
+// https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h
+fn tensor_format(kind: u32) -> Option<(&'static str, u64, u64)> {
+    Some(match kind {
+        0 => ("F32", 1, 4),
+        1 => ("F16", 1, 2),
+        2 => ("Q4_0", 32, 18),
+        3 => ("Q4_1", 32, 20),
+        6 => ("Q5_0", 32, 22),
+        7 => ("Q5_1", 32, 24),
+        8 => ("Q8_0", 32, 34),
+        9 => ("Q8_1", 32, 36),
+        10 => ("Q2_K", 256, 84),
+        11 => ("Q3_K", 256, 110),
+        12 => ("Q4_K", 256, 144),
+        13 => ("Q5_K", 256, 176),
+        14 => ("Q6_K", 256, 210),
+        15 => ("Q8_K", 256, 292),
+        16 => ("IQ2_XXS", 256, 66),
+        17 => ("IQ2_XS", 256, 74),
+        18 => ("IQ3_XXS", 256, 98),
+        19 => ("IQ1_S", 256, 50),
+        20 => ("IQ4_NL", 32, 18),
+        21 => ("IQ3_S", 256, 110),
+        22 => ("IQ2_S", 256, 82),
+        23 => ("IQ4_XS", 256, 136),
+        24 => ("I8", 1, 1),
+        25 => ("I16", 1, 2),
+        26 => ("I32", 1, 4),
+        27 => ("I64", 1, 8),
+        28 => ("F64", 1, 8),
+        29 => ("IQ1_M", 256, 56),
+        30 => ("BF16", 1, 2),
+        34 => ("TQ1_0", 256, 54),
+        35 => ("TQ2_0", 256, 66),
+        39 => ("MXFP4", 32, 17),
+        40 => ("NVFP4", 64, 36),
+        _ => return None,
+    })
+}
+
+fn tensor_size(block: u64, bytes: u64, shape: &[u64]) -> Result<u64> {
     let elements = shape
         .iter()
         .try_fold(1u64, |n, dim| n.checked_mul(*dim))
@@ -134,12 +121,14 @@ fn tensor_size(kind: u32, shape: &[u64]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+
     #[test]
     fn reads_descriptors_and_metadata() {
-        fn string(out: &mut Vec<u8>, value: &str) {
-            out.extend_from_slice(&(value.len() as u64).to_le_bytes());
-            out.extend_from_slice(value.as_bytes());
-        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.gguf");
         let mut bytes = b"GGUF".to_vec();
@@ -180,15 +169,56 @@ mod tests {
             .unwrap();
         assert!(TensorData::open(&path, 0).is_err());
     }
+
+    #[test]
+    fn reads_nvfp4_beside_an_unknown_tensor_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        string(&mut bytes, "general.alignment");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&128u32.to_le_bytes());
+        for (name, kind, offset) in [("future", 123u32, 0u64), ("weights", 40, 128)] {
+            string(&mut bytes, name);
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&64u64.to_le_bytes());
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        bytes.resize(bytes.len().next_multiple_of(128) + 128, 0);
+        bytes.extend_from_slice(&[0x38, 0x40, 0x01, 0x7f]);
+        bytes.extend_from_slice(&[0x92; 32]);
+        std::fs::write(&path, bytes).unwrap();
+
+        let output = render(&path).unwrap();
+        assert!(output.contains("[future](mdcat-tensor:0) | 64 | Unknown (123) | —"));
+        assert!(output.contains("[weights](mdcat-tensor:1) | 64 | NVFP4 | 36"));
+        assert!(TensorData::open(&path, 0).is_err());
+
+        let data = TensorData::open(&path, 1).unwrap();
+        let layout = data.quantization().unwrap();
+        assert_eq!(layout.block_len, 64);
+        assert_eq!(layout.metadata.len(), 4);
+        assert_eq!(data.quantized_field(0, 0).unwrap(), "56");
+        assert_eq!(data.quantized_field(0, 4).unwrap(), "2");
+        assert_eq!(data.quantized_field(0, 12).unwrap(), "9");
+        for (index, expected) in [(0, 1.0), (8, -0.5), (16, 2.0), (32, 1.0 / 512.0), (63, 0.0)] {
+            assert_eq!(data.number(index).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn real_iq4_xs_model_if_requested() {
         let Some(path) = std::env::var_os("MDCAT_IQ4_XS_TEST_FILE") else {
             return;
         };
         let path = Path::new(&path);
-        let (model, _, _) = open_model(path).unwrap();
+        let (model, _) = open_model(path).unwrap();
         let mut checked = 0;
-        for (index, descriptor) in model.tensors().iter().enumerate() {
+        for (index, descriptor) in model.tensors.iter().enumerate() {
             if descriptor.kind != 23 {
                 continue;
             }
@@ -363,22 +393,20 @@ impl TensorData {
 
     /// Open a descriptor by its file-order index, checking its payload range.
     pub fn open(path: &Path, index: usize) -> Result<Self> {
-        let (model, mapping, little) = open_model(path)?;
+        let (model, mapping) = open_model(path)?;
         let tensor = model
-            .tensors()
+            .tensors
             .get(index)
             .context("Tensor index out of range")?;
+        let (kind, block, bytes) = tensor_format(tensor.kind)
+            .with_context(|| format!("Unknown GGUF tensor type: {}", tensor.kind))?;
         anyhow::ensure!(
-            matches!(
-                tensor.kind,
-                0 | 1 | 2 | 3 | 6 | 7 | 8 | 9 | 23 | 24..=28 | 30 | 39
-            ),
-            "Value exploration is not yet supported for {}",
-            gguf_rs::GGMLType::try_from(tensor.kind)?
+            matches!(tensor.kind, 0..=3 | 6..=9 | 23..=28 | 30 | 39 | 40),
+            "Value exploration is not yet supported for {kind}"
         );
-        let size = tensor_size(tensor.kind, &tensor.shape)?;
+        let size = tensor_size(block, bytes, &tensor.shape)?;
         let offset = model
-            .data_offset()
+            .data_offset
             .checked_add(tensor.offset)
             .context("Tensor offset overflow")?;
         let end = offset.checked_add(size).context("Tensor range overflow")?;
@@ -394,30 +422,16 @@ impl TensorData {
             offset: usize::try_from(offset)?,
             name: tensor.name.clone(),
             shape: tensor.shape.iter().rev().copied().collect(),
-            kind: gguf_rs::GGMLType::try_from(tensor.kind)?.to_string(),
+            kind: kind.to_owned(),
             type_id: tensor.kind,
-            little,
+            little: model.little,
             elements,
         })
     }
 
     fn decode(&self, index: u64) -> Result<TensorValue> {
         anyhow::ensure!(index < self.elements, "Tensor index out of range");
-        let (block, size) = match self.type_id {
-            0 | 26 => (1, 4),
-            1 | 25 | 30 => (1, 2),
-            24 => (1, 1),
-            27 | 28 => (1, 8),
-            2 => (32, 18),
-            3 => (32, 20),
-            6 => (32, 22),
-            7 => (32, 24),
-            8 => (32, 34),
-            9 => (32, 36),
-            39 => (32, 17),
-            23 => (256, 136),
-            _ => anyhow::bail!("Unsupported tensor type"),
-        };
+        let (_, block, size) = tensor_format(self.type_id).context("Unsupported tensor type")?;
         let start = self.offset + usize::try_from((index / block) * size)?;
         let b = self
             .mapping
@@ -509,10 +523,6 @@ impl TensorData {
             }
             39 => {
                 // GGML's E2M1 table is doubled; the E8M0 scale is halved.
-                // https://github.com/ggml-org/ggml/blob/master/src/ggml-quants.c
-                let values = [
-                    0., 1., 2., 3., 4., 6., 8., 12., 0., -1., -2., -3., -4., -6., -8., -12.,
-                ];
                 let e = b[0] as u32;
                 let scale = f32::from_bits(if e < 2 {
                     0x00200000 << e
@@ -524,7 +534,11 @@ impl TensorData {
                 } else {
                     b[1 + j - 16] >> 4
                 };
-                values[q as usize] * scale
+                E2M1_DOUBLED[q as usize] * scale
+            }
+            40 => {
+                let scale = nvfp4_scale(b[j / 16]);
+                E2M1_DOUBLED[nvfp4_code(b, j) as usize] * scale
             }
             _ => unreachable!(),
         };
@@ -548,6 +562,7 @@ impl TensorData {
             2 | 6 | 8 | 39 => &["Scale"],
             3 | 7 => &["Scale", "Min"],
             9 => &["Scale", "Sum"],
+            40 => &["Scale0", "Scale1", "Scale2", "Scale3"],
             23 => &[
                 "Scale",
                 "Subscale0",
@@ -562,14 +577,14 @@ impl TensorData {
             _ => return None,
         };
         Some(Quantization {
-            block_len: if self.type_id == 23 { 256 } else { 32 },
+            block_len: tensor_format(self.type_id)?.1 as usize,
             metadata,
         })
     }
 
     /// Read stored block metadata or an unmodified integer code as text.
     /// FP16 metadata is shown as its unsigned 16-bit storage word; MXFP4 scales
-    /// are shown as their unsigned E8M0 exponent byte.
+    /// and NVFP4 scales are shown as their unsigned E8M0 and E4M3 bytes.
     pub fn quantized_field(&self, block: u64, field: usize) -> Result<String> {
         Ok(format!("{:.0}", self.quantized_number(block, field)?))
     }
@@ -587,22 +602,20 @@ impl TensorData {
             field < layout.metadata.len() + layout.block_len,
             "Block field out of range"
         );
-        let size = match self.type_id {
-            2 => 18,
-            3 => 20,
-            6 => 22,
-            7 => 24,
-            8 => 34,
-            9 => 36,
-            39 => 17,
-            23 => 136,
-            _ => unreachable!(),
-        };
+        let (_, _, size) = tensor_format(self.type_id).context("Unsupported tensor type")?;
+        let size = usize::try_from(size)?;
         let start = self.offset + usize::try_from(block)? * size;
         let b = self
             .mapping
             .get(start..start + size)
             .context("Truncated quantization block")?;
+        if self.type_id == 40 {
+            return Ok(f64::from(if field < layout.metadata.len() {
+                b[field]
+            } else {
+                nvfp4_code(b, field - layout.metadata.len())
+            }));
+        }
         let u16_at = |i| {
             let a = [b[i], b[i + 1]];
             if self.little {
@@ -667,4 +680,33 @@ impl TensorData {
 // Unsigned six-bit storage code; decoding subtracts 32 from this value.
 fn iq4_xs_subscale(block: &[u8], high: u16, group: usize) -> u8 {
     ((block[4 + group / 2] >> (4 * (group % 2))) & 15) | (((high >> (2 * group)) & 3) as u8) << 4
+}
+
+// GGML uses doubled E2M1 values and half the scale for both FP4 formats.
+// https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c
+const E2M1_DOUBLED: [f32; 16] = [
+    0., 1., 2., 3., 4., 6., 8., 12., 0., -1., -2., -3., -4., -6., -8., -12.,
+];
+
+fn nvfp4_scale(scale: u8) -> f32 {
+    if scale == 0x7f {
+        return 0.0;
+    }
+    let exponent = i32::from((scale >> 3) & 15);
+    let mantissa = f32::from(scale & 7);
+    if exponent == 0 {
+        mantissa / 1024.0
+    } else {
+        (8.0 + mantissa) * 2.0_f32.powi(exponent - 11)
+    }
+}
+
+fn nvfp4_code(block: &[u8], index: usize) -> u8 {
+    // Each group stores its first eight codes in the low nibbles.
+    let packed = block[4 + (index / 16) * 8 + index % 8];
+    if index % 16 < 8 {
+        packed & 15
+    } else {
+        packed >> 4
+    }
 }
