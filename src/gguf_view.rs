@@ -211,10 +211,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an IQ4_XS model in MDCAT_IQ4_XS_TEST_FILE"]
     fn real_iq4_xs_model_if_requested() {
-        let Some(path) = std::env::var_os("MDCAT_IQ4_XS_TEST_FILE") else {
-            return;
-        };
+        let path = std::env::var_os("MDCAT_IQ4_XS_TEST_FILE")
+            .expect("set MDCAT_IQ4_XS_TEST_FILE to an IQ4_XS model");
         let path = Path::new(&path);
         let (model, _) = open_model(path).unwrap();
         let mut checked = 0;
@@ -250,22 +250,24 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an MXFP4 model in MDCAT_GGUF_TEST_FILE"]
     fn real_model_if_requested() {
-        if let Some(path) = std::env::var_os("MDCAT_GGUF_TEST_FILE") {
-            let output = render(Path::new(&path)).unwrap();
-            assert!(output.contains("MXFP4"));
-            assert!(output.contains("tokenizer.ggml.tokens"));
-            eprintln!("rendered {} bytes", output.len());
-            for index in [0, 1, 20] {
-                let data = TensorData::open(Path::new(&path), index).unwrap();
-                eprintln!(
-                    "{} {} {:?}: {}",
-                    data.name,
-                    data.kind,
-                    data.shape,
-                    data.value(0).unwrap()
-                );
-            }
+        let path = std::env::var_os("MDCAT_GGUF_TEST_FILE")
+            .expect("set MDCAT_GGUF_TEST_FILE to an MXFP4 model");
+        let path = Path::new(&path);
+        let output = render(path).unwrap();
+        assert!(output.contains("MXFP4"));
+        assert!(output.contains("tokenizer.ggml.tokens"));
+        eprintln!("rendered {} bytes", output.len());
+        for index in [0, 1, 20] {
+            let data = TensorData::open(path, index).unwrap();
+            eprintln!(
+                "{} {} {:?}: {}",
+                data.name,
+                data.kind,
+                data.shape,
+                data.value(0).unwrap()
+            );
         }
     }
 
