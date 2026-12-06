@@ -51,6 +51,7 @@ mod query;
 mod scope_hint;
 mod table_chart;
 mod table_diff;
+mod tensor_normalization;
 mod tensor_stats;
 mod tensor_view;
 mod text_selection;

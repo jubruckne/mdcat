@@ -225,7 +225,10 @@ pub fn run(
                 json.prepare_for_height(height);
             }
             if let Some(tensor) = document.tensor.as_mut() {
-                if tensor.resize(usize::from(area.width.saturating_sub(4)), height) {
+                let normalization_changed = tensor.update_normalization();
+                if tensor.resize(usize::from(area.width.saturating_sub(4)), height)
+                    || normalization_changed
+                {
                     rendered_width = None;
                 }
                 scroll = 0;
@@ -1042,7 +1045,7 @@ pub fn run(
                     || document
                         .tensor
                         .as_ref()
-                        .is_some_and(|view| view.hover_needs_tick())
+                        .is_some_and(|view| view.needs_tick())
                     || grep_input.is_some()
                     || selection.poll_timeout(std::time::Duration::MAX, std::time::Instant::now())
                         != std::time::Duration::MAX

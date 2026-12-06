@@ -1,15 +1,44 @@
 //! A viewport over mapped tensor values, with spreadsheet-style navigation.
-use crate::tensor_stats::{Axis, Hover, Statistics, Target};
+use crate::tensor_normalization::{Normalization, Normalizer, Scales};
+use crate::tensor_stats::{
+    Axis, CodeRange, Distribution, FloatFieldHistograms, Hover, SignedFloatStatistics, Statistics,
+    Target, HISTOGRAM_BINS,
+};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mdcat::gguf_view::TensorData;
 use ratatui::{
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
 };
 use std::{sync::Arc, time::Instant};
 
 const COLUMN_GAP: usize = 2;
+
+enum HoverBody {
+    Text(Vec<Line<'static>>),
+    Floats(FloatTooltip),
+}
+
+struct FloatTooltip {
+    columns: [Vec<Line<'static>>; 3],
+    column_width: u16,
+    notice: Option<Line<'static>>,
+}
+impl FloatTooltip {
+    fn rows(&self) -> usize {
+        self.columns.iter().map(Vec::len).max().unwrap_or(0) + usize::from(self.notice.is_some())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FloatPanelLayout {
+    width: usize,
+    bar_height: u16,
+    rules: bool,
+}
+
 pub struct TensorView {
     pub data: Arc<TensorData>,
     hover: Hover,
@@ -23,6 +52,8 @@ pub struct TensorView {
     height: usize,
     goto: Option<String>,
     quantized: bool,
+    normalization: Normalization,
+    normalizer: Normalizer,
     message: String,
 }
 impl TensorView {
@@ -40,6 +71,8 @@ impl TensorView {
             height: 20,
             goto: None,
             quantized: false,
+            normalization: Normalization::Off,
+            normalizer: Normalizer::default(),
             message: String::new(),
         })
     }
@@ -117,17 +150,88 @@ impl TensorView {
             None => self.logical_column(column).to_string(),
         }
     }
-    fn cell_text(&self, row: u64, col: u64) -> String {
+    fn cell(&self, row: u64, col: u64) -> (String, Option<f64>) {
         let (rows, cols, _) = self.value_dimensions();
         if !self.quantized {
-            return self.value_text((self.plane * rows + row) * cols + col);
+            let index = (self.plane * rows + row) * cols + col;
+            if let Some(scales) = self.active_scales() {
+                return match self.data.number(index) {
+                    Ok(value) => {
+                        let value = scales.apply(self.normalization, index, value);
+                        (format!("{value:.6}"), Some(value))
+                    }
+                    Err(_) => ("ERR".into(), None),
+                };
+            }
+            return (self.value_text(index), None);
         }
         let layout = self.data.quantization().unwrap();
         let fields = (layout.block_len + layout.metadata.len()) as u64;
         let block = (self.plane * rows + row) * (cols / layout.block_len as u64) + col / fields;
-        self.data
+        let display = self
+            .data
             .quantized_field(block, (col % fields) as usize)
-            .unwrap_or_else(|_| "ERR".into())
+            .unwrap_or_else(|_| "ERR".into());
+        (display, None)
+    }
+    fn cell_text(&self, row: u64, col: u64) -> String {
+        self.cell(row, col).0
+    }
+    fn heatmap_style(value: f64, dark: bool) -> Style {
+        if !value.is_finite() || value == 0.0 {
+            return Style::default();
+        }
+        let neutral = if dark { [202, 210, 220] } else { [64, 73, 87] };
+        let endpoint = match (dark, value.is_sign_negative()) {
+            (true, true) => [102, 204, 255],
+            (true, false) => [255, 158, 85],
+            (false, true) => [15, 98, 167],
+            (false, false) => [174, 54, 25],
+        };
+        let intensity = value.abs();
+        let [red, green, blue] = std::array::from_fn(|index| {
+            let start = f64::from(neutral[index]);
+            let end = f64::from(endpoint[index]);
+            (start + intensity * (end - start)).round() as u8
+        });
+        Style::default().fg(Color::Rgb(red, green, blue))
+    }
+    fn active_normalization(&self) -> Normalization {
+        if self.quantized {
+            Normalization::Off
+        } else {
+            self.normalization
+        }
+    }
+    fn active_scales(&self) -> Option<&Arc<Scales>> {
+        if self.active_normalization() == Normalization::Off {
+            None
+        } else {
+            self.normalizer.scales(self.plane)
+        }
+    }
+    pub fn update_normalization(&mut self) -> bool {
+        if self.active_normalization() == Normalization::Off {
+            self.normalizer.cancel();
+            return false;
+        }
+        let (rows, columns, _) = self.data_dimensions();
+        match self
+            .normalizer
+            .update(&self.data, self.plane, rows, columns)
+        {
+            Ok(false) => false,
+            Ok(true) => {
+                self.reveal();
+                true
+            }
+            Err(error) => {
+                self.normalization = Normalization::Off;
+                self.message = format!("Normalization unavailable: {error:#}");
+                self.reveal();
+                true
+            }
+        }
     }
     fn block_style(&self, col: u64, dark: bool) -> Style {
         let layout = self.data.quantization().unwrap();
@@ -262,22 +366,15 @@ impl TensorView {
         if !self.message.is_empty() {
             return format!(" {} ", self.message);
         }
-        if self.data.quantization().is_some() {
-            format!(
-                " {} · g: {} · Ctrl+G: go to cell · [ ]: slice · q: back ",
-                if self.quantized {
-                    "Quantized codes"
-                } else {
-                    "Dequantized"
-                },
-                if self.quantized {
-                    "dequantize"
-                } else {
-                    "quantize"
-                }
-            )
+        let mode = self.normalization.label();
+        if self.quantized {
+            " Quantized codes · g: dequantize · n: normalize · Ctrl+G: go to cell · [ ]: slice · q: back ".into()
+        } else if self.normalization != Normalization::Off && self.active_scales().is_none() {
+            format!(" n: {mode} · Calculating normalization… ")
+        } else if self.data.quantization().is_some() {
+            format!(" n: {mode} · g: quantize · Ctrl+G: go to cell · [ ]: slice · q: back ")
         } else {
-            " ↑↓←→: cells · PgUp/Dn: rows · Ctrl+G: go to cell · q: back ".into()
+            format!(" n: {mode} · ↑↓←→: cells · PgUp/Dn: rows · Ctrl+G: go to cell · q: back ")
         }
     }
     pub fn key(&mut self, key: KeyEvent) -> bool {
@@ -343,6 +440,15 @@ impl TensorView {
             }
             KeyCode::Char('[') => self.plane = self.plane.saturating_sub(1),
             KeyCode::Char(']') => self.plane = (self.plane + 1).min(planes - 1),
+            KeyCode::Char('n') if key.modifiers.is_empty() => {
+                self.normalization = self.normalization.next();
+                if self.quantized {
+                    let index = self.flat_index();
+                    self.quantized = false;
+                    self.select_flat(index);
+                    return true;
+                }
+            }
             KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.goto = Some(String::new())
             }
@@ -398,9 +504,17 @@ impl TensorView {
         if x >= self.width || y >= self.height {
             return None;
         }
+        let normalization = self.active_normalization();
+        if normalization != Normalization::Off && self.active_scales().is_none() {
+            return None;
+        }
         let (rows, columns, planes) = self.value_dimensions();
         let axis = if y == 0 && x < self.gutter() {
-            Axis::Tensor { planes }
+            if normalization == Normalization::Off {
+                Axis::Tensor { planes }
+            } else {
+                Axis::Table
+            }
         } else if y == 0 {
             Axis::Column(self.column_at(x)?)
         } else if x < self.gutter() && (self.top + (y - 1) as u64) < rows {
@@ -416,6 +530,7 @@ impl TensorView {
                 self.plane
             },
             quantized: self.quantized,
+            normalization,
             rows,
             columns,
         })
@@ -423,10 +538,12 @@ impl TensorView {
     pub fn update_hover(&mut self, mouse: Option<(usize, usize)>) {
         let target = self.statistics_target(mouse);
         self.hover_anchor = mouse;
-        self.hover.update(target, &self.data, Instant::now());
+        let scales = self.active_scales().cloned();
+        self.hover
+            .update(target, &self.data, scales.as_ref(), Instant::now());
     }
-    pub fn hover_needs_tick(&self) -> bool {
-        self.hover.needs_tick()
+    pub fn needs_tick(&self) -> bool {
+        self.normalizer.pending() || self.hover.needs_tick()
     }
     pub fn clear_hover(&mut self) {
         self.update_hover(None);
@@ -441,8 +558,45 @@ impl TensorView {
         };
         self.reveal();
     }
+    fn histogram_style(dark: bool, plain: bool, series: usize) -> Style {
+        let colors = if dark {
+            [(166, 215, 224), (210, 188, 232), (235, 196, 153)]
+        } else {
+            [(45, 112, 130), (119, 75, 155), (140, 98, 48)]
+        };
+        let (r, g, b) = colors[series % colors.len()];
+        if plain {
+            Style::default()
+        } else {
+            Style::default().fg(Color::Rgb(r, g, b))
+        }
+    }
+
+    fn histogram_bars(
+        counts: &[u64],
+        height: u16,
+        bar_width: usize,
+        indent: usize,
+        style: Style,
+        maximum: Option<u64>,
+    ) -> impl Iterator<Item = Line<'static>> + '_ {
+        let maximum = maximum
+            .unwrap_or_else(|| counts.iter().copied().max().unwrap_or(1))
+            .max(1) as f64;
+        let symbols = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        (0..height).rev().map(move |level| {
+            let mut plot = " ".repeat(indent);
+            for &count in counts {
+                let units = (count as f64 / maximum * f64::from(height * 8)).round() as u16;
+                let filled = units.saturating_sub(level * 8).min(8) as usize;
+                plot.extend(std::iter::repeat_n(symbols[filled], bar_width));
+            }
+            Line::styled(plot, style)
+        })
+    }
+
     fn histogram_lines(
-        stats: &Statistics,
+        stats: &Distribution,
         label: &str,
         height: u16,
         integer: bool,
@@ -451,23 +605,10 @@ impl TensorView {
         series: usize,
     ) -> Vec<Line<'static>> {
         let mut lines = vec![Line::raw(label.to_owned())];
-        if stats.finite == 0 {
+        if stats.count == 0 {
             lines.push(Line::raw("No finite values"));
             return lines;
         }
-        let maximum = stats.histogram.iter().copied().max().unwrap_or(1).max(1) as f64;
-        let symbols = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-        let colors = if dark {
-            [(166, 215, 224), (210, 188, 232), (235, 196, 153)]
-        } else {
-            [(45, 112, 130), (119, 75, 155), (140, 98, 48)]
-        };
-        let (r, g, b) = colors[series % colors.len()];
-        let style = if plain {
-            Style::default()
-        } else {
-            Style::default().fg(Color::Rgb(r, g, b))
-        };
         let range = Line::raw(if integer {
             format!("{:.0} ← range → {:.0}", stats.minimum, stats.maximum)
         } else {
@@ -475,20 +616,222 @@ impl TensorView {
         });
         let plot_width = stats.histogram.len() * 2;
         let plot_indent = 2 + range.width().saturating_sub(plot_width) / 2;
-        for level in (0..height).rev() {
-            let mut plot = " ".repeat(plot_indent);
-            for count in stats.histogram {
-                let units = (count as f64 / maximum * f64::from(height * 8)).round() as u16;
-                let filled = units.saturating_sub(level * 8).min(8) as usize;
-                plot.push(symbols[filled]);
-                plot.push(symbols[filled]);
-            }
-            lines.push(Line::styled(plot, style));
-        }
+        lines.extend(Self::histogram_bars(
+            &stats.histogram,
+            height,
+            2,
+            plot_indent,
+            Self::histogram_style(dark, plain, series),
+            None,
+        ));
         let range_indent = 2 + plot_width.saturating_sub(range.width()) / 2;
         lines.push(Line::raw(format!("{:range_indent$}{range}", "")));
         lines
     }
+
+    fn excluded_values_line(stats: &Statistics) -> Option<Line<'static>> {
+        (stats.values.count != stats.total).then(|| {
+            Line::raw(format!(
+                "{} finite · {} NaN/Inf excluded",
+                stats.values.count,
+                stats.total - stats.values.count
+            ))
+        })
+    }
+
+    fn float_tooltip(
+        stats: &Statistics,
+        signed: &SignedFloatStatistics,
+        bounds: Rect,
+        dark: bool,
+        plain: bool,
+    ) -> FloatTooltip {
+        let notice = Self::excluded_values_line(stats);
+        let column_width = (bounds.width.saturating_sub(6) / 3).clamp(1, 34);
+        let width = usize::from(column_width);
+        let height = usize::from(bounds.height.saturating_sub(4))
+            .saturating_sub(usize::from(notice.is_some()));
+        let value_sections = stats.values.histogram.len().div_ceil(width);
+        let sections = value_sections + 2 * HISTOGRAM_BINS.div_ceil(width);
+        let axis_rows = if width >= 23 { 1 } else { 2 };
+        // One heading, two statistics, and three plot labels sit above the axes.
+        let fixed_rows = 6 + axis_rows + 2;
+        // Fit three rows per chart before spending space on the separators.
+        let bar_rows = height.saturating_sub(fixed_rows);
+        let preferred_height = (bar_rows / sections).clamp(1, 3);
+        let rules = bar_rows >= sections * preferred_height + 3;
+        let bar_rows = bar_rows - 3 * usize::from(rules);
+        let layout = FloatPanelLayout {
+            width,
+            bar_height: (bar_rows / sections).clamp(1, 4) as u16,
+            rules,
+        };
+        let field_axes = [
+            Self::code_axis(signed.exponent_range, width),
+            Self::code_axis(signed.mantissa_range, width),
+        ];
+        let columns = [
+            ("Negative", &signed.negative.values, &signed.negative.fields),
+            ("All", &stats.values, &signed.all_fields),
+            ("Positive", &signed.positive.values, &signed.positive.fields),
+        ]
+        .map(|(name, values, fields)| {
+            Self::float_panel_lines(name, values, fields, &field_axes, layout, dark, plain)
+        });
+        FloatTooltip {
+            columns,
+            column_width,
+            notice,
+        }
+    }
+
+    fn float_panel_lines(
+        name: &str,
+        values: &Distribution,
+        fields: &FloatFieldHistograms,
+        field_axes: &[String; 2],
+        layout: FloatPanelLayout,
+        dark: bool,
+        plain: bool,
+    ) -> Vec<Line<'static>> {
+        let width = layout.width;
+        let heading = format!("{name} · {}", values.count);
+        let heading = if heading.chars().count() <= width {
+            heading
+        } else {
+            name.to_owned()
+        };
+        let mut lines = vec![Line::raw(heading).centered()];
+        if values.count == 0 {
+            let empty = if width >= 16 {
+                "No finite values"
+            } else {
+                "No values"
+            };
+            lines.push(Line::raw(empty).centered());
+            return lines;
+        }
+        let indent = if width >= 14 { " " } else { "" };
+        let summary_width = width.saturating_sub(indent.len() + 6);
+        lines.push(Line::raw(format!(
+            "{indent}Mean  {}",
+            Self::float_stat(values.mean, summary_width)
+        )));
+        lines.push(Line::raw(format!(
+            "{indent}Range {}",
+            Self::float_stat(values.maximum - values.minimum, summary_width)
+        )));
+
+        let values_label = format!("Values · {} equal-width bins", values.histogram.len());
+        let values_label = if values_label.chars().count() <= width {
+            values_label
+        } else {
+            Self::histogram_label("Values", width)
+        };
+        let plots = [
+            (values_label, values.histogram.as_slice(), None),
+            (
+                Self::histogram_label("Exponents", width),
+                fields.exponents.as_slice(),
+                Some(&field_axes[0]),
+            ),
+            (
+                Self::histogram_label("Mantissa", width),
+                fields.mantissa.as_slice(),
+                Some(&field_axes[1]),
+            ),
+        ];
+        for (series, (label, counts, axis)) in plots.into_iter().enumerate() {
+            if layout.rules {
+                lines.push(Line::raw("─".repeat(width)));
+            }
+            lines.push(Line::raw(label).centered());
+            let bar_width = (width.min(32) / counts.len()).clamp(1, 2);
+            let per_section = width / bar_width;
+            let maximum = counts.iter().copied().max();
+            for counts in counts.chunks(per_section) {
+                lines.extend(
+                    Self::histogram_bars(
+                        counts,
+                        layout.bar_height,
+                        bar_width,
+                        0,
+                        Self::histogram_style(dark, plain, series),
+                        maximum,
+                    )
+                    .map(Line::centered),
+                );
+            }
+            if let Some(axis) = axis {
+                lines.push(Line::raw(axis.clone()).centered());
+            } else {
+                let full_axis = format!("{:.4} ← range → {:.4}", values.minimum, values.maximum);
+                if width >= 23 {
+                    let axis = if full_axis.chars().count() <= width {
+                        full_axis
+                    } else {
+                        let number_width = (width - 3) / 2;
+                        format!(
+                            "{} … {}",
+                            Self::float_stat(values.minimum, number_width),
+                            Self::float_stat(values.maximum, number_width)
+                        )
+                    };
+                    lines.push(Line::raw(axis).centered());
+                } else {
+                    let number_width = width.saturating_sub(4);
+                    lines.push(
+                        Line::raw(format!(
+                            "Min {}",
+                            Self::float_stat(values.minimum, number_width)
+                        ))
+                        .centered(),
+                    );
+                    lines.push(
+                        Line::raw(format!(
+                            "Max {}",
+                            Self::float_stat(values.maximum, number_width)
+                        ))
+                        .centered(),
+                    );
+                }
+            }
+        }
+        lines
+    }
+
+    fn histogram_label(name: &str, width: usize) -> String {
+        let full = format!("{name} · {HISTOGRAM_BINS} bins");
+        if full.chars().count() <= width {
+            full
+        } else {
+            name.to_owned()
+        }
+    }
+
+    fn code_axis(range: CodeRange, width: usize) -> String {
+        let CodeRange { minimum, maximum } = range;
+        let full = format!("{minimum} ← code → {maximum}");
+        if full.chars().count() <= width {
+            return full;
+        }
+        let compact = format!("{minimum}…{maximum}");
+        if compact.chars().count() <= width {
+            compact
+        } else {
+            format!("{minimum:.1e}…{maximum:.1e}")
+        }
+    }
+
+    fn float_stat(value: f64, width: usize) -> String {
+        let fixed = format!("{value:.4}");
+        if fixed.len() <= width {
+            fixed
+        } else {
+            format!("{value:.4e}")
+        }
+    }
+
     fn statistics_lines(
         stats: &Statistics,
         quantized: bool,
@@ -496,43 +839,32 @@ impl TensorView {
         dark: bool,
         plain: bool,
     ) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
-        if stats.finite != stats.total {
-            lines.push(Line::raw(format!(
-                "{} finite · {} NaN/Inf excluded",
-                stats.finite,
-                stats.total - stats.finite
-            )));
-        }
-        if !quantized && stats.finite > 0 {
-            lines.push(Line::raw(format!("Min   {:.6}", stats.minimum)));
-            lines.push(Line::raw(format!("Max   {:.6}", stats.maximum)));
-            lines.push(Line::raw(format!("Mean  {:.6}", stats.mean)));
+        let mut lines: Vec<_> = Self::excluded_values_line(stats).into_iter().collect();
+        let values = &stats.values;
+        if !quantized && values.count > 0 {
+            lines.push(Line::raw(format!("Min   {:.6}", values.minimum)));
+            lines.push(Line::raw(format!("Max   {:.6}", values.maximum)));
+            lines.push(Line::raw(format!("Mean  {:.6}", values.mean)));
         }
         let multiple = quantized && !stats.metadata.is_empty();
         let height = if multiple { 3 } else { 4 };
+        let label = if quantized && aggregate {
+            "Codes".to_owned()
+        } else {
+            format!("Histogram · {} equal-width bins", values.histogram.len())
+        };
         lines.extend(Self::histogram_lines(
-            stats,
-            if quantized && aggregate {
-                "Codes"
-            } else {
-                "Histogram · 16 equal-width bins"
-            },
-            height,
-            quantized,
-            dark,
-            plain,
-            0,
+            values, &label, height, quantized, dark, plain, 0,
         ));
         if quantized {
             for (series, (label, metadata)) in stats.metadata.iter().enumerate() {
                 lines.push(Line::raw(format!(
                     "  {}",
-                    "─".repeat(stats.histogram.len() * 2)
+                    "─".repeat(values.histogram.len() * 2)
                 )));
                 lines.push(Line::default());
                 lines.extend(Self::histogram_lines(
-                    metadata,
+                    &metadata.values,
                     &format!("{label} · {} values", metadata.total),
                     height,
                     true,
@@ -548,14 +880,11 @@ impl TensorView {
     pub fn draw_hover(
         &self,
         frame: &mut ratatui::Frame<'_>,
-        bounds: ratatui::layout::Rect,
+        bounds: Rect,
         dark: bool,
         plain: bool,
     ) {
-        use ratatui::{
-            layout::Rect,
-            widgets::{Block, Clear, Paragraph},
-        };
+        use ratatui::widgets::{Block, Borders, Clear, Paragraph};
         if !self.hover.visible(Instant::now()) || bounds.width < 20 || bounds.height < 6 {
             return;
         }
@@ -567,6 +896,7 @@ impl TensorView {
         };
         let label = match target.axis {
             Axis::Tensor { .. } => "Tensor".to_owned(),
+            Axis::Table => "Table".to_owned(),
             Axis::Row(row) => format!("Row {row}"),
             Axis::Column(col) => {
                 let header = self.header(col);
@@ -577,29 +907,40 @@ impl TensorView {
                 }
             }
         };
-        let lines = match self.hover.result() {
-            None => vec![Line::raw(match self.hover.progress_percent() {
+        let title = Line::raw(format!(" {label} · {} values ", target.count()));
+        let body = match self.hover.result() {
+            None => HoverBody::Text(vec![Line::raw(match self.hover.progress_percent() {
                 100 if target.quantized && !matches!(target.axis, Axis::Column(_)) => {
                     "Calculating scale histograms…".to_owned()
                 }
                 percent => format!("Calculating statistics… {percent}%"),
-            })],
-            Some(Err(error)) => vec![Line::raw(format!("Statistics unavailable: {error}"))],
-            Some(Ok(stats)) => Self::statistics_lines(
-                stats,
-                target.quantized,
-                !matches!(target.axis, Axis::Column(_)),
-                dark,
-                plain,
-            ),
+            })]),
+            Some(Err(error)) => {
+                HoverBody::Text(vec![Line::raw(format!("Statistics unavailable: {error}"))])
+            }
+            Some(Ok(stats)) => {
+                if let Some(signed) = &stats.signed {
+                    HoverBody::Floats(Self::float_tooltip(stats, signed, bounds, dark, plain))
+                } else {
+                    HoverBody::Text(Self::statistics_lines(
+                        stats,
+                        target.quantized,
+                        !matches!(target.axis, Axis::Column(_)),
+                        dark,
+                        plain,
+                    ))
+                }
+            }
         };
-        let title = Line::raw(format!(" {label} · {} values ", target.count()));
-        let content_width = lines.iter().map(Line::width).max().unwrap_or(0);
-        let width = (content_width + 2)
-            .max(title.width())
-            .saturating_add(2)
-            .min(usize::from(bounds.width.saturating_sub(2))) as u16;
-        let height = (lines.len() as u16 + 2).min(bounds.height.saturating_sub(2));
+        let (width, rows) = match &body {
+            HoverBody::Text(lines) => {
+                let content = lines.iter().map(Line::width).max().unwrap_or(0);
+                let width = (content + 2).max(title.width()).saturating_add(2);
+                (width.min(usize::from(bounds.width - 2)) as u16, lines.len())
+            }
+            HoverBody::Floats(tooltip) => (tooltip.column_width * 3 + 4, tooltip.rows()),
+        };
+        let height = (rows as u16 + 2).min(bounds.height.saturating_sub(2));
         let anchor_x = bounds.x.saturating_add(2).saturating_add(mouse_x as u16);
         let anchor_y = bounds.y.saturating_add(1).saturating_add(mouse_y as u16);
         let x = anchor_x
@@ -638,15 +979,43 @@ impl TensorView {
             })
         };
         frame.render_widget(Clear, area);
-        frame.render_widget(
-            Paragraph::new(Text::from(lines)).style(style).block(
-                Block::bordered()
-                    .style(style)
-                    .border_style(border)
-                    .title(title),
-            ),
-            area,
-        );
+        let block = Block::bordered()
+            .style(style)
+            .border_style(border)
+            .title(title);
+        match body {
+            HoverBody::Text(lines) => {
+                frame.render_widget(
+                    Paragraph::new(Text::from(lines)).style(style).block(block),
+                    area,
+                );
+            }
+            HoverBody::Floats(tooltip) => {
+                let mut inside = block.inner(area);
+                frame.render_widget(block, area);
+                if let Some(notice) = tooltip.notice {
+                    frame.render_widget(
+                        Paragraph::new(notice.centered()).style(style),
+                        Rect::new(inside.x, inside.y, inside.width, 1),
+                    );
+                    inside.y += 1;
+                    inside.height = inside.height.saturating_sub(1);
+                }
+                let mut x = inside.x;
+                let last = tooltip.columns.len() - 1;
+                for (index, lines) in tooltip.columns.into_iter().enumerate() {
+                    let mut panel = Paragraph::new(Text::from(lines)).style(style);
+                    let has_divider = index < last;
+                    if has_divider {
+                        panel =
+                            panel.block(Block::new().borders(Borders::RIGHT).border_style(border));
+                    }
+                    let width = tooltip.column_width + u16::from(has_divider);
+                    frame.render_widget(panel, Rect::new(x, inside.y, width, inside.height));
+                    x += width;
+                }
+            }
+        }
     }
 
     pub fn render(&self, dark: bool) -> Text<'static> {
@@ -687,11 +1056,11 @@ impl TensorView {
                         self.separator_style(columns[index - 1].0, col, dark),
                     ));
                 }
-                let display = self.cell_text(row, col);
+                let (display, normalized) = self.cell(row, col);
                 let mut style = if self.quantized {
                     self.block_style(col, dark)
                 } else {
-                    Style::default()
+                    normalized.map_or_else(Style::default, |value| Self::heatmap_style(value, dark))
                 };
                 if (row, col) == (self.row, self.column) {
                     style = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
@@ -836,13 +1205,14 @@ pub(crate) mod tests {
             axis: Axis::Row(0),
             plane: 0,
             quantized: true,
+            normalization: Normalization::Off,
             rows: 2,
             columns: 256,
         };
         let stats = Statistics::calculate(target, data, &AtomicBool::new(false))
             .unwrap()
             .unwrap();
-        assert_eq!(stats.histogram, [16; 16]);
+        assert_eq!(stats.values.histogram, [16; 16]);
         assert_eq!(stats.metadata.len(), 2);
         assert_eq!(
             (stats.metadata[0].0, stats.metadata[0].1.total),
@@ -852,7 +1222,7 @@ pub(crate) mod tests {
             (stats.metadata[1].0, stats.metadata[1].1.total),
             ("Subscales", 8)
         );
-        assert_eq!(stats.metadata[1].1.histogram.iter().sum::<u64>(), 8);
+        assert_eq!(stats.metadata[1].1.values.histogram.iter().sum::<u64>(), 8);
         view.resize(120, 12);
         view.column = 255;
         let toggle = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
@@ -895,6 +1265,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scalar_tooltip_shows_negative_all_and_positive_side_by_side() {
+        use std::sync::atomic::AtomicBool;
+        let values = [-0.065403f32, 0.073215, -0.003056, -0.001068];
+        let (_dir, path) = scalar_fixture(
+            0,
+            values
+                .into_iter()
+                .cycle()
+                .take(24)
+                .flat_map(f32::to_le_bytes),
+        );
+        let data = TensorData::open(&path, 0).unwrap();
+        let target = Target {
+            axis: Axis::Row(0),
+            plane: 0,
+            quantized: false,
+            normalization: Normalization::Off,
+            rows: 3,
+            columns: 4,
+        };
+        let stats = Statistics::calculate(target, &data, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        let mantissas = values.map(|value| value.to_bits() & 0x7f_ffff);
+        let minimum = mantissas.iter().min().unwrap();
+        let maximum = mantissas.iter().max().unwrap();
+        let mantissa_axis = format!("{minimum} ← code → {maximum}");
+        for (width, height) in [(46, 20), (60, 24), (80, 16), (80, 23), (120, 30)] {
+            let tooltip = TensorView::float_tooltip(
+                &stats,
+                stats.signed.as_ref().unwrap(),
+                Rect::new(0, 0, width, height),
+                true,
+                false,
+            );
+            assert!(tooltip.rows() <= usize::from(height - 4));
+            assert!(tooltip.column_width * 3 + 4 <= width - 2);
+            for (panel, heading, mean, range) in [
+                (0, "Negative · 3", " Mean  -0.0232", " Range 0.0643"),
+                (1, "All · 4", " Mean  0.0009", " Range 0.1386"),
+                (2, "Positive · 1", " Mean  0.0732", " Range 0.0000"),
+            ] {
+                let lines = &tooltip.columns[panel];
+                assert!(lines
+                    .iter()
+                    .all(|line| line.width() <= usize::from(tooltip.column_width)));
+                let text: Vec<_> = lines.iter().map(Line::to_string).collect();
+                assert_eq!(text[0], heading);
+                assert_eq!(text[1].trim(), mean.trim());
+                assert_eq!(text[2].trim(), range.trim());
+                for label in ["Values", "Exponents", "Mantissa"] {
+                    assert!(text.iter().any(|line| line.starts_with(label)), "{label}");
+                }
+                if (width, height) == (80, 23) {
+                    assert!(text.iter().any(|line| line == "Values · 20 bins"));
+                    for (label, axis) in [
+                        ("Exponents · 20 bins", "117 ← code → 123"),
+                        ("Mantissa · 20 bins", mantissa_axis.as_str()),
+                    ] {
+                        let label = text.iter().position(|line| line == label).unwrap();
+                        let axis = text.iter().position(|line| line == axis).unwrap();
+                        assert_eq!(axis - label - 1, 3);
+                        assert!(lines[label + 1..axis].iter().all(|line| line.width() == 20));
+                    }
+                }
+            }
+        }
+        let column = Target {
+            axis: Axis::Column(0),
+            ..target
+        };
+        let stats = Statistics::calculate(column, &data, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        let tooltip = TensorView::float_tooltip(
+            &stats,
+            stats.signed.as_ref().unwrap(),
+            Rect::new(0, 0, 80, 24),
+            true,
+            false,
+        );
+        assert_eq!(tooltip.columns[2][0].to_string(), "Positive · 0");
+        assert_eq!(tooltip.columns[2][1].to_string(), "No finite values");
+    }
+
+    #[test]
     fn quantized_tooltips_only_show_separate_code_scale_and_offset_histograms() {
         use std::sync::atomic::AtomicBool;
         let (_dir, path) = quantized_fixture_kind(false, 3);
@@ -903,6 +1359,7 @@ pub(crate) mod tests {
             axis: Axis::Row(0),
             plane: 0,
             quantized: true,
+            normalization: Normalization::Off,
             rows: 2,
             columns: 64,
         };
@@ -912,8 +1369,8 @@ pub(crate) mod tests {
         assert_eq!(stats.metadata.len(), 2);
         assert_eq!(stats.metadata[0].0, "Scales");
         assert_eq!(stats.metadata[1].0, "Offsets");
-        assert_eq!(stats.metadata[0].1.histogram.iter().sum::<u64>(), 2);
-        assert_eq!(stats.metadata[1].1.histogram.iter().sum::<u64>(), 2);
+        assert_eq!(stats.metadata[0].1.values.histogram.iter().sum::<u64>(), 2);
+        assert_eq!(stats.metadata[1].1.values.histogram.iter().sum::<u64>(), 2);
         assert_eq!(data.quantized_field(0, 0).unwrap(), "15360");
         assert_eq!(data.quantized_field(0, 1).unwrap(), "48128");
         let lines = TensorView::statistics_lines(&stats, true, true, true, false);
@@ -986,6 +1443,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        scalar_fixture(0, (0..24).flat_map(|value| (value as f32).to_le_bytes()))
+    }
+
+    pub(crate) fn scalar_fixture(
+        kind: u32,
+        payload: impl IntoIterator<Item = u8>,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tensor.gguf");
         let mut bytes = b"GGUF".to_vec();
@@ -998,15 +1462,95 @@ pub(crate) mod tests {
         for dim in [4u64, 3, 2] {
             bytes.extend(dim.to_le_bytes());
         }
-        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(kind.to_le_bytes());
         bytes.extend(0u64.to_le_bytes());
         bytes.resize(bytes.len().next_multiple_of(32), 0);
-        for value in 0..24 {
-            bytes.extend((value as f32).to_le_bytes());
-        }
+        bytes.extend(payload);
         std::fs::write(&path, bytes).unwrap();
         (dir, path)
     }
+    #[test]
+    fn tensor_normalization_cycles_scopes_and_colors_normalized_weights() {
+        use std::{thread, time::Duration};
+        let weights = [
+            -2.0f32,
+            1.0,
+            0.0,
+            f32::INFINITY,
+            -4.0,
+            -0.0,
+            0.0,
+            f32::NAN,
+            8.0,
+            -4.0,
+            0.0,
+            -0.0,
+            4.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            8.0,
+            0.0,
+            0.0,
+            16.0,
+            -2.0,
+            0.0,
+            0.0,
+        ];
+        let (_dir, path) = scalar_fixture(0, weights.into_iter().flat_map(f32::to_le_bytes));
+        let mut view = TensorView::open(&path, 0).unwrap();
+        view.resize(100, 8);
+        let n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        let wait_for_scales = |view: &mut TensorView| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while view.active_scales().is_none() {
+                view.update_normalization();
+                assert!(Instant::now() < deadline, "{}", view.footer());
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        assert_eq!(view.cell_text(0, 0), "-2.000000");
+        assert!(view.key(n));
+        wait_for_scales(&mut view);
+        assert_eq!(view.cell_text(0, 0), "-1.000000");
+        assert_eq!(view.cell_text(0, 1), "0.500000");
+        assert_eq!(view.cell_text(1, 1), "-0.000000");
+        assert_eq!(view.cell_text(0, 3), "inf");
+        assert_eq!(view.cell_text(1, 3), "NaN");
+        let rendered = view.render(true);
+        assert_eq!(
+            rendered.lines[1].spans[1].style.fg,
+            Some(Color::Rgb(102, 204, 255))
+        );
+        assert_eq!(
+            rendered.lines[3].spans[1].style.fg,
+            Some(Color::Rgb(255, 158, 85))
+        );
+        assert_eq!(rendered.lines[1].spans[5].style.fg, None);
+
+        assert!(view.key(n));
+        assert_eq!(view.cell_text(0, 1), "0.250000");
+        assert_eq!(view.cell_text(2, 1), "-1.000000");
+        assert_eq!(view.cell_text(0, 2), "0.000000");
+        assert!(view.key(n));
+        assert_eq!(view.cell_text(0, 1), "0.125000");
+        assert!(view.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE)));
+        wait_for_scales(&mut view);
+        assert_eq!(view.cell_text(0, 1), "0.062500");
+        let target = view.statistics_target(Some((0, 0))).unwrap();
+        assert_eq!(
+            (target.axis, target.plane, target.count()),
+            (Axis::Table, 1, 12)
+        );
+
+        assert!(view.key(n));
+        assert_eq!(view.normalization, Normalization::Off);
+        assert_eq!(view.cell_text(0, 1), "1.000000");
+        assert_eq!(view.render(true).lines[1].spans[1].style.fg, None);
+    }
+
     #[test]
     fn tensor_grid_uses_fixed_decimals_and_fits_wide_columns() {
         let (_dir, path) = fixture();

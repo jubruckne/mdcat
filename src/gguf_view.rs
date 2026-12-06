@@ -359,6 +359,8 @@ pub struct TensorData {
 enum TensorValue {
     Integer(i64),
     Float(f32),
+    Float16(half::f16),
+    BFloat16(half::bf16),
     Double(f64),
 }
 
@@ -366,10 +368,30 @@ impl TensorData {
     /// Read a numeric value for statistics without display rounding.
     /// Integer values are converted to f64 for aggregation.
     pub fn number(&self, index: u64) -> Result<f64> {
+        Ok(self.number_and_float_bits(index)?.0)
+    }
+
+    /// Return the exponent and mantissa field widths for supported scalar floats.
+    pub fn float_field_widths(&self) -> Option<(usize, usize)> {
+        match self.type_id {
+            0 => Some((8, 23)),
+            1 => Some((5, 10)),
+            30 => Some((8, 7)),
+            _ => None,
+        }
+    }
+
+    /// Read a numeric value and the original storage bits for F32, F16, or BF16.
+    pub fn number_and_float_bits(&self, index: u64) -> Result<(f64, Option<u32>)> {
         Ok(match self.decode(index)? {
-            TensorValue::Integer(value) => value as f64,
-            TensorValue::Float(value) => f64::from(value),
-            TensorValue::Double(value) => value,
+            TensorValue::Integer(value) => (value as f64, None),
+            TensorValue::Float(value) => (
+                f64::from(value),
+                (self.type_id == 0).then_some(value.to_bits()),
+            ),
+            TensorValue::Float16(value) => (value.to_f64(), Some(u32::from(value.to_bits()))),
+            TensorValue::BFloat16(value) => (value.to_f64(), Some(u32::from(value.to_bits()))),
+            TensorValue::Double(value) => (value, None),
         })
     }
 
@@ -378,6 +400,8 @@ impl TensorData {
         Ok(match self.decode(index)? {
             TensorValue::Integer(value) => value.to_string(),
             TensorValue::Float(value) => format!("{value:.6}"),
+            TensorValue::Float16(value) => format!("{:.6}", value.to_f32()),
+            TensorValue::BFloat16(value) => format!("{:.6}", value.to_f32()),
             TensorValue::Double(value) => format!("{value:.6}"),
         })
     }
@@ -387,6 +411,8 @@ impl TensorData {
         Ok(match self.decode(index)? {
             TensorValue::Integer(value) => value.to_string(),
             TensorValue::Float(value) => value.to_string(),
+            TensorValue::Float16(value) => value.to_f32().to_string(),
+            TensorValue::BFloat16(value) => value.to_f32().to_string(),
             TensorValue::Double(value) => value.to_string(),
         })
     }
@@ -465,8 +491,8 @@ impl TensorData {
         let j = (index % block) as usize;
         let value = match self.type_id {
             0 => f32::from_bits(u32_at(0)),
-            1 => half_at(0),
-            30 => half::bf16::from_bits(u16_at(0)).to_f32(),
+            1 => return Ok(TensorValue::Float16(half::f16::from_bits(u16_at(0)))),
+            30 => return Ok(TensorValue::BFloat16(half::bf16::from_bits(u16_at(0)))),
             24 => return Ok(TensorValue::Integer(i64::from(b[0] as i8))),
             25 => return Ok(TensorValue::Integer(i64::from(u16_at(0) as i16))),
             26 => return Ok(TensorValue::Integer(i64::from(u32_at(0) as i32))),
