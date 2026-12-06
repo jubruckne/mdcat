@@ -24,20 +24,41 @@ use ratatui::{
     },
 };
 
+fn stop_terminal_reporting() -> std::io::Result<()> {
+    let disabled = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableFocusChange,
+        DisableBracketedPaste
+    );
+    // Drop queued reports before the shell or editor starts reading the terminal.
+    #[cfg(unix)]
+    let flushed =
+        nix::sys::termios::tcflush(std::io::stdin(), nix::sys::termios::FlushArg::TCIFLUSH);
+    disabled?;
+    #[cfg(unix)]
+    flushed?;
+    Ok(())
+}
+
 fn install_terminal_panic_hook() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = execute!(
-                std::io::stdout(),
-                DisableMouseCapture,
-                DisableFocusChange,
-                DisableBracketedPaste
-            );
+            let _ = stop_terminal_reporting();
             previous(info);
         }));
     });
+}
+
+fn is_interrupt_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key) if key.kind != KeyEventKind::Release
+            && key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+    )
 }
 
 fn apply_grep(
@@ -100,9 +121,21 @@ pub fn run(
             .environment(document.environment.clone())
             .resource_handler(resources),
     );
-    // Ratatui installs its own hook for raw mode and the alternate screen.
-    install_terminal_panic_hook();
+    #[cfg(unix)]
+    let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT])?;
+    #[cfg(unix)]
+    let mut interrupt_signal = None;
+    #[cfg(unix)]
+    let mut interrupted = || {
+        interrupt_signal = interrupt_signal.or_else(|| signals.pending().next());
+        interrupt_signal.is_some()
+    };
+    #[cfg(not(unix))]
+    let interrupted = || false;
+
+    // Chain our hook ahead of Ratatui's so reporting stops before raw mode ends.
     let mut terminal = ratatui::try_init()?;
+    install_terminal_panic_hook();
     let result = (|| -> Result<()> {
         execute!(
             std::io::stdout(),
@@ -150,9 +183,19 @@ pub fn run(
 
         let animation_started = std::time::Instant::now();
         let mut focused = true;
-        loop {
+        'viewer: while !interrupted() {
             while !focused {
-                if matches!(event::read()?, Event::FocusGained) {
+                if interrupted() {
+                    break 'viewer;
+                }
+                if !event::poll(std::time::Duration::from_millis(100))? {
+                    continue;
+                }
+                let event = event::read()?;
+                if is_interrupt_key(&event) {
+                    break 'viewer;
+                }
+                if matches!(event, Event::FocusGained) {
                     focused = true;
                     if let Some(view) = document.directory_view.as_mut() {
                         view.set_marker_focus(true);
@@ -1032,7 +1075,11 @@ pub fn run(
                     poll_timeout.min(deadline.saturating_duration_since(std::time::Instant::now()));
             }
             let event_ready = loop {
-                if event::poll(poll_timeout)? {
+                let ready = event::poll(poll_timeout)?;
+                if interrupted() {
+                    break 'viewer;
+                }
+                if ready {
                     break true;
                 }
                 // An unchanged directory poll needs no new frame. Stay asleep here
@@ -1081,6 +1128,9 @@ pub fn run(
             let mut open_directory_all = false;
             let mut go_back = false;
             let event = event::read()?;
+            if is_interrupt_key(&event) {
+                break;
+            }
             if let Event::Mouse(mouse) = &event {
                 mouse_position = Some((mouse.column, mouse.row));
             }
@@ -1096,11 +1146,6 @@ pub fn run(
                 Event::Key(key)
                     if key.kind != KeyEventKind::Release && document.tensor.is_some() =>
                 {
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        break;
-                    }
                     let tensor = document.tensor.as_mut().unwrap();
                     if !tensor.is_editing()
                         && matches!(
@@ -1187,9 +1232,6 @@ pub fn run(
                     );
                     let mut close = false;
                     match key.code {
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            break
-                        }
                         KeyCode::Esc if !picker.filter.is_empty() => picker.clear_filter(),
                         KeyCode::Esc => close = true,
                         KeyCode::Backspace => {
@@ -1263,9 +1305,6 @@ pub fn run(
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release && query.open => {
                     match key.code {
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            break
-                        }
                         KeyCode::Esc | KeyCode::Tab => query.open = false,
                         KeyCode::Enter if !query.busy() && !query.input.trim().is_empty() => {
                             query.submit(&document.source);
@@ -1294,9 +1333,6 @@ pub fn run(
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release && response.visible => {
                     match key.code {
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            break
-                        }
                         KeyCode::Esc | KeyCode::Tab | KeyCode::Char('q') => {
                             response.visible = false;
                             response.drag = None;
@@ -1323,9 +1359,6 @@ pub fn run(
                     let input = grep_input.as_mut().unwrap();
                     let old_input = input.input.clone();
                     match key.code {
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            break
-                        }
                         KeyCode::Esc => {
                             grep_input = None;
                             grep_deadline = None;
@@ -1403,9 +1436,6 @@ pub fn run(
                 Event::Key(key) if key.kind != KeyEventKind::Release && search.open => {
                     let old_input = search.input.clone();
                     match key.code {
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            break
-                        }
                         KeyCode::Esc => {
                             search.open = false;
                             search.pending_until = None;
@@ -1900,7 +1930,6 @@ pub fn run(
                     status.clear();
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     KeyCode::Char('q') | KeyCode::Esc => {
                         if history.is_empty() && document.original_view.is_none() {
                             break;
@@ -2424,16 +2453,16 @@ pub fn run(
         }
         Ok(())
     })();
-    let mouse_restore = execute!(
-        std::io::stdout(),
-        DisableMouseCapture,
-        DisableFocusChange,
-        DisableBracketedPaste
-    );
+    let input_restore = stop_terminal_reporting();
     let restore = ratatui::try_restore();
+    drop(terminal);
     result?;
-    mouse_restore?;
+    input_restore?;
     restore?;
+    #[cfg(unix)]
+    if let Some(signal) = interrupt_signal.or_else(|| signals.pending().next()) {
+        signal_hook::low_level::emulate_default_handler(signal)?;
+    }
     Ok(())
 }
 
@@ -2441,13 +2470,10 @@ fn edit_in_nano(
     terminal: &mut ratatui::DefaultTerminal,
     path: &std::path::Path,
 ) -> Result<std::process::ExitStatus> {
-    execute!(
-        std::io::stdout(),
-        DisableMouseCapture,
-        DisableFocusChange,
-        DisableBracketedPaste
-    )?;
-    ratatui::try_restore()?;
+    let input_restore = stop_terminal_reporting();
+    let restore = ratatui::try_restore();
+    input_restore?;
+    restore?;
     let shell = std::env::var_os("SHELL").map(std::path::PathBuf::from);
     let shell_name = shell
         .as_ref()

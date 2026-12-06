@@ -49,6 +49,84 @@ mod cli {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn viewer_restores_terminal_after_sigint() {
+        use std::fs::File;
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use nix::pty::{openpty, Winsize};
+        use nix::sys::termios::tcgetattr;
+
+        let pty = openpty(
+            &Winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+            None,
+        )
+        .unwrap();
+        let mut master = File::from(pty.master);
+        let slave = File::from(pty.slave);
+        fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+        let original_mode = tcgetattr(&slave).unwrap();
+        let mut child = cargo_mdcat()
+            .args(["--theme", "light", "sample/common-mark.md"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+
+        let mut terminal_output = Vec::new();
+        let mut interrupted = false;
+        let hidden_cursor = b"\x1b[?25l";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            // The test holds the slave open to inspect its mode after the viewer exits.
+            if let Err(error) = master.read_to_end(&mut terminal_output) {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            }
+            if !interrupted
+                && terminal_output
+                    .windows(hidden_cursor.len())
+                    .any(|bytes| bytes == hidden_cursor)
+            {
+                interrupted = Command::new("kill")
+                    .args(["-s", "INT", &child.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success();
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                let _ = master.read_to_end(&mut terminal_output);
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("Viewer did not exit after SIGINT");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(interrupted, "Viewer did not draw a frame");
+        assert_eq!(status.signal(), Some(signal_hook::consts::SIGINT));
+        for mode in [1000, 1002, 1003, 1004, 1006, 1015, 1049, 2004] {
+            let reset = format!("\x1b[?{mode}l");
+            assert!(terminal_output
+                .windows(reset.len())
+                .any(|bytes| bytes == reset.as_bytes()));
+        }
+        assert!(terminal_output
+            .windows(6)
+            .any(|bytes| bytes == b"\x1b[?25h"));
+        assert_eq!(tcgetattr(&slave).unwrap(), original_mode);
+    }
+
     #[test]
     fn redirected_output_renders_without_browsing() {
         let output = run_cargo_mdcat(["--no-browse", "sample/common-mark.md"]);
