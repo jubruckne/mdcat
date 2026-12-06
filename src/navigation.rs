@@ -146,13 +146,19 @@ impl Document {
 
     pub fn load(path: PathBuf, options: mdcat::RenderOptions) -> Result<Self> {
         let mut document = Self::load_file(path, options)?;
-        if !document.is_directory && mdcat::graphviz::is_dot_path(&document.path) {
+        if document.is_directory {
+            return Ok(document);
+        }
+        if mdcat::graphviz::is_dot_path(&document.path) {
             let svg = mdcat::graphviz::render_svg(&document.source)
                 .with_context(|| format!("Failed to lay out {}", document.path.display()))?;
             let mut image = pulldown_cmark_mdcat::resources::SvgImage::from_data(svg.as_bytes())
                 .with_context(|| format!("Failed to load diagram {}", document.path.display()))?;
             image.trim_horizontal_margins("graph0", 4.0);
             document.image = Some(crate::image_view::ImageSource::Svg(image));
+        } else if mdcat::tsv::is_tsv_path(&document.path) {
+            document.language = None;
+            document.input.clone_from(&document.source);
         }
         Ok(document)
     }
@@ -302,7 +308,7 @@ impl Document {
                     "h" | "hpp" | "hh" | "hxx" | "cc" | "cxx" | "metal" => "cpp",
                     "py" => "python",
                     "gv" => "dot",
-                    "txt" | "log" => "",
+                    "txt" | "log" | "tsv" => "",
                     other => other,
                 }
                 .to_owned(),
@@ -399,6 +405,10 @@ impl Document {
                 .path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    }
+
+    pub fn is_tsv_table(&self) -> bool {
+        !self.is_directory && self.language.is_none() && mdcat::tsv::is_tsv_path(&self.path)
     }
 
     fn load_directory(path: PathBuf) -> Result<Self> {
@@ -740,7 +750,7 @@ impl Document {
         self.json = None;
         self.diff = None;
         if self.language.is_none() {
-            self.language = Some("md".into());
+            self.language = Some(if self.is_tsv_table() { "" } else { "md" }.into());
             self.input = options.tabs.map_or_else(
                 || self.source.clone(),
                 |width| expand_tabs(&self.source, width).into_owned(),

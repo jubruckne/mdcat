@@ -140,6 +140,32 @@ mod cli {
     }
 
     #[test]
+    fn tsv_renders_literal_cells_and_keeps_columns_from_ragged_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.TSV");
+        std::fs::write(
+            &path,
+            "\u{feff}Crate\tVersion\r\n短\t\t**extra|value**\r\ndemo\t:smile:\r\nlast\t\t\r\n",
+        )
+        .unwrap();
+        let output = cargo_mdcat()
+            .args(["--no-colour", "--no-pager", "--tabs=4", "--emoji"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let rendered = String::from_utf8(output.stdout).unwrap();
+        assert!(!rendered.contains(['\u{feff}', '\r', '\t']));
+        assert!(rendered.contains("Crate  Version"), "{rendered}");
+        assert!(
+            rendered.contains("短              **extra|value**"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("demo   :smile:"), "{rendered}");
+        assert!(rendered.contains("last"), "{rendered}");
+    }
+
+    #[test]
     fn show_help() {
         let output = run_cargo_mdcat(["--help"]);
         let stdout = std::str::from_utf8(&output.stdout).unwrap();

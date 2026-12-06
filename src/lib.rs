@@ -14,7 +14,9 @@
 
 pub mod gguf_view;
 pub mod graphviz;
+pub mod tsv;
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::stdin;
 use std::io::{self, prelude::*, BufWriter};
@@ -291,51 +293,17 @@ pub fn process_file(
         return Ok(());
     }
     let (base_dir, input) = read_input(filename)?;
-    let (body, frontmatter) = pulldown_cmark_mdcat::split_frontmatter(&input);
-    let with_frontmatter_table;
-    let body: &str = if render_options.frontmatter {
-        match frontmatter
-            .and_then(|(format, raw)| pulldown_cmark_mdcat::frontmatter_table_markdown(format, raw))
-        {
-            Some(table) => {
-                with_frontmatter_table = format!("{table}\n{body}");
-                &with_frontmatter_table
-            }
-            None => body,
-        }
-    } else {
-        body
-    };
-    let input = match render_options.tabs {
-        Some(tab_width) => expand_tabs(body, tab_width),
-        None => std::borrow::Cow::Borrowed(body),
-    };
-    let input = input.as_ref();
     event!(
         Level::TRACE,
         "Read input, using {} as base directory",
         base_dir.display()
     );
-    let options = markdown_options(render_options.smart_punctuation);
-    let toc_events = if render_options.toc {
-        let file_ref = (filename != "-")
-            .then(|| {
-                std::path::Path::new(filename)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-            })
-            .flatten();
-        toc::build_toc_events(input, options, file_ref)
+    let markdown;
+    let parser: Box<dyn Iterator<Item = pulldown_cmark::Event>> = if tsv::is_tsv_path(path) {
+        Box::new(tsv::table_events(&input).into_iter())
     } else {
-        Vec::new()
-    };
-    let parser = toc_events
-        .into_iter()
-        .chain(Parser::new_ext(input, options));
-    let parser: Box<dyn Iterator<Item = pulldown_cmark::Event>> = if render_options.emoji {
-        Box::new(substitute_emoji(parser))
-    } else {
-        Box::new(parser)
+        markdown = markdown_input(&input, render_options);
+        markdown_events(filename, &markdown, render_options)
     };
     let env = Environment::for_local_directory(&base_dir)?;
 
@@ -375,6 +343,49 @@ pub fn process_file(
     }
     sink.flush().or_else(ignore_broken_pipe)?;
     Ok(())
+}
+
+fn markdown_input(input: &str, options: RenderOptions) -> Cow<'_, str> {
+    let (body, frontmatter) = pulldown_cmark_mdcat::split_frontmatter(input);
+    let body = if options.frontmatter {
+        frontmatter
+            .and_then(|(format, raw)| pulldown_cmark_mdcat::frontmatter_table_markdown(format, raw))
+            .map_or(Cow::Borrowed(body), |table| {
+                format!("{table}\n{body}").into()
+            })
+    } else {
+        Cow::Borrowed(body)
+    };
+    if let Some(width) = options.tabs {
+        if let Cow::Owned(expanded) = expand_tabs(&body, width) {
+            return Cow::Owned(expanded);
+        }
+    }
+    body
+}
+
+fn markdown_events<'a>(
+    filename: &str,
+    input: &'a str,
+    render_options: RenderOptions,
+) -> Box<dyn Iterator<Item = pulldown_cmark::Event<'a>> + 'a> {
+    let options = markdown_options(render_options.smart_punctuation);
+    let toc_events = if render_options.toc {
+        let file_ref = (filename != "-")
+            .then(|| Path::new(filename).file_name()?.to_str())
+            .flatten();
+        toc::build_toc_events(input, options, file_ref)
+    } else {
+        Vec::new()
+    };
+    let parser = toc_events
+        .into_iter()
+        .chain(Parser::new_ext(input, options));
+    if render_options.emoji {
+        Box::new(substitute_emoji(parser))
+    } else {
+        Box::new(parser)
+    }
 }
 
 /// Create the resource handler for mdcat.

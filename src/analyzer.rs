@@ -4211,6 +4211,21 @@ fn render_document_with_selection_metadata(
             Vec::new(),
         ));
     }
+    if document.is_tsv_table() {
+        let events =
+            crate::table_chart::sort_markdown(mdcat::tsv::table_events(input), table_sorts);
+        let (text, links, tables, rows) =
+            pulldown_cmark_mdcat::ratatui::push_linked_text_with_table_rows(
+                settings,
+                &document.environment,
+                resources,
+                events.into_iter(),
+                table_width,
+            )?;
+        *table_bounds = tables;
+        *table_rows = rows;
+        return Ok((text, links));
+    }
     if let Some(language) = &document.language {
         let events = vec![
             MarkdownEvent::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
@@ -4491,6 +4506,9 @@ fn anchor_line_with_table_width(
     options: mdcat::RenderOptions,
     table_width: u16,
 ) -> Result<Option<usize>> {
+    if document.is_tsv_table() {
+        return Ok(None);
+    }
     if document.blame.is_some() {
         return Ok(crate::navigation::source_line(anchor)
             .map(|line| line.min(document.source.lines().count().max(1)) - 1));
@@ -4612,6 +4630,9 @@ fn available_file_links(
     document: &crate::navigation::Document,
     options: mdcat::RenderOptions,
 ) -> Vec<String> {
+    if document.is_tsv_table() {
+        return Vec::new();
+    }
     if let Some(json) = document
         .json
         .as_ref()
@@ -5753,6 +5774,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tsv_viewer_renders_sortable_rows_and_preserves_source_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.tsv");
+        let source = "Crate\tVersion\nclap\t4.6.10\nanyhow\t1.0.105\n";
+        std::fs::write(&path, source).unwrap();
+        let options = mdcat::RenderOptions {
+            tabs: Some(4),
+            ..Default::default()
+        };
+        let mut document = crate::navigation::Document::load(path, options).unwrap();
+        assert_eq!(document.input, source);
+        let syntax = two_face::syntax::extra_newlines();
+        let settings = Settings {
+            terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
+            terminal_size: Default::default(),
+            syntax_set: &syntax,
+            theme: Default::default(),
+            syntax_theme: None,
+        };
+        let mut bounds = Vec::new();
+        let mut rows = Vec::new();
+        let sorts = std::collections::HashMap::from([(
+            0,
+            crate::table_chart::Sort {
+                column: 0,
+                descending: false,
+            },
+        )]);
+        let (text, _) = render_document_with_selection_metadata(
+            &document,
+            &document.input,
+            &settings,
+            &pulldown_cmark_mdcat::resources::NoopResourceHandler,
+            options,
+            80,
+            &mut bounds,
+            &mut rows,
+            &sorts,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(text.lines[rows[0].0].to_string().contains("Crate"));
+        assert!(text.lines[rows[1].0].to_string().contains("anyhow"));
+        assert!(text.lines[rows[2].0].to_string().contains("clap"));
+        assert!(crate::table_chart::pinned_header(&text, &bounds, rows[2].0, 5).is_some());
+
+        document.show_source(options);
+        assert!(!document.is_tsv_table());
+        assert_eq!(
+            document.input,
+            "Crate   Version\nclap    4.6.10\nanyhow  1.0.105\n"
+        );
     }
 
     #[test]

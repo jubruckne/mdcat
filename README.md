@@ -163,6 +163,9 @@ Use `+` and `-` to zoom further and Left/Right to pan a zoomed diagram.
 Direct output uses the configured terminal image protocol when available and prints the DOT source
 otherwise. The bundled [oxidot](https://docs.rs/oxidot/latest/oxidot/) library uses the `dot` layout
 and displays the first graph in each file.
+Open a tab-separated file with `mdcat data.tsv`. The first row supplies the column headers,
+and long cells wrap to fit. In browse mode, the header stays visible while scrolling, and
+clicking a column header sorts the rows.
 Attach `:172` (or `#L172`) to a path to jump to source line 172; this works with
 clicks and the link picker. Line links to Markdown files show their literal source.
 The initial browse argument also accepts `:line`, for example
