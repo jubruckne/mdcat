@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::{
     event::{
@@ -59,6 +59,41 @@ fn is_interrupt_key(event: &Event) -> bool {
             && key.code == KeyCode::Char('c')
             && key.modifiers.contains(KeyModifiers::CONTROL)
     )
+}
+
+fn image_scroll_step(kind: MouseEventKind) -> Option<isize> {
+    match kind {
+        MouseEventKind::ScrollDown => Some(3),
+        MouseEventKind::ScrollUp => Some(-3),
+        MouseEventKind::Moved => Some(0),
+        _ => None,
+    }
+}
+
+fn batch_image_scroll(
+    first: MouseEvent,
+    scroll: &mut usize,
+    max_scroll: usize,
+    mouse_position: &mut Option<(u16, u16)>,
+    mut next_ready: impl FnMut() -> std::io::Result<Option<Event>>,
+) -> std::io::Result<Option<Event>> {
+    let mut event = Event::Mouse(first);
+    // Bound a batch so continuous input cannot starve the display.
+    for _ in 0..256 {
+        let Event::Mouse(mouse) = event else {
+            return Ok(Some(event));
+        };
+        let Some(step) = image_scroll_step(mouse.kind) else {
+            return Ok(Some(event));
+        };
+        *scroll = scroll.saturating_add_signed(step).min(max_scroll);
+        *mouse_position = Some((mouse.column, mouse.row));
+        let Some(next) = next_ready()? else {
+            return Ok(None);
+        };
+        event = next;
+    }
+    Ok(Some(event))
 }
 
 fn apply_grep(
@@ -180,6 +215,7 @@ pub fn run(
         let mut grep_deadline: Option<std::time::Instant> = None;
         let mut image_picker: Option<ratatui_image::picker::Picker> = None;
         let mut image_state: Option<crate::image_view::ImageView> = None;
+        let mut pending_event = None;
 
         let animation_started = std::time::Instant::now();
         let mut focused = true;
@@ -1077,7 +1113,7 @@ pub fn run(
                     poll_timeout.min(deadline.saturating_duration_since(std::time::Instant::now()));
             }
             let event_ready = loop {
-                let ready = event::poll(poll_timeout)?;
+                let ready = pending_event.is_some() || event::poll(poll_timeout)?;
                 if interrupted() {
                     break 'viewer;
                 }
@@ -1129,7 +1165,10 @@ pub fn run(
             let mut pasted_path = false;
             let mut open_directory_all = false;
             let mut go_back = false;
-            let event = event::read()?;
+            let event = match pending_event.take() {
+                Some(event) => event,
+                None => event::read()?,
+            };
             if is_interrupt_key(&event) {
                 break;
             }
@@ -2065,6 +2104,28 @@ pub fn run(
                         }
                         rendered_width = None;
                     }
+                }
+                Event::Mouse(mouse)
+                    if image_state.is_some() && image_scroll_step(mouse.kind).is_some() =>
+                {
+                    use std::time::{Duration, Instant};
+
+                    let deadline = Instant::now() + Duration::from_millis(8);
+                    pending_event = batch_image_scroll(
+                        mouse,
+                        &mut scroll,
+                        max_scroll,
+                        &mut mouse_position,
+                        || {
+                            // Crossterm's Unix reader needs a positive timeout to drain
+                            // events that are already buffered.
+                            if Instant::now() < deadline && event::poll(Duration::from_millis(1))? {
+                                event::read().map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                    )?;
                 }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left)
@@ -5099,6 +5160,42 @@ fn resize_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_wheel_batch_preserves_reversals_and_stops_at_clicks() {
+        use super::{
+            batch_image_scroll, Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let mouse = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        let click = Event::Mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6));
+        let mut queued = [
+            Event::Mouse(mouse(MouseEventKind::Moved, 4)),
+            Event::Mouse(mouse(MouseEventKind::ScrollUp, 5)),
+            click.clone(),
+            Event::Mouse(mouse(MouseEventKind::ScrollUp, 6)),
+        ]
+        .into_iter();
+        let mut scroll = 9;
+        let mut position = None;
+        let pending = batch_image_scroll(
+            mouse(MouseEventKind::ScrollDown, 3),
+            &mut scroll,
+            10,
+            &mut position,
+            || Ok(queued.next()),
+        )
+        .unwrap();
+        assert_eq!(scroll, 7);
+        assert_eq!(position, Some((5, 1)));
+        assert_eq!(pending, Some(click));
+        assert_eq!(queued.count(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn panic_restores_extra_terminal_modes() {
