@@ -17,6 +17,4 @@ mod detect;
 pub mod sixel_probe;
 
 pub use self::detect::TerminalProgram;
-#[cfg(any(test, feature = "ratatui"))]
-pub use self::size::PixelSize;
-pub use self::size::TerminalSize;
+pub use self::size::{PixelSize, TerminalSize};
