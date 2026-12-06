@@ -14,6 +14,8 @@ use std::{
     process::Command,
 };
 
+use crate::git_directory::git;
+
 #[derive(Clone, PartialEq, Eq)]
 struct Change {
     index: u8,
@@ -120,24 +122,6 @@ fn marker_stage(age: std::time::Duration) -> u8 {
     (age.as_secs() / 20).min(3) as u8
 }
 
-fn git(root: &Path, args: &[&str], paths: &[PathBuf]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .args(["--no-pager", "--literal-pathspecs", "-C"])
-        .arg(root)
-        .args(args)
-        .arg("--")
-        .args(paths)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .output()
-        .context("Could not run Git directory command")?;
-    anyhow::ensure!(
-        out.status.success(),
-        "Git directory: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(out.stdout)
-}
 fn path_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {

@@ -39,6 +39,7 @@ mod code_format;
 mod code_hover;
 mod diff_view;
 mod directory_view;
+mod file_changes;
 mod git_directory;
 mod git_links;
 mod history_view;

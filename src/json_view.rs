@@ -446,6 +446,26 @@ impl JsonView {
         fields
     }
 
+    pub(crate) fn source_rows(&self, output: &mut crate::file_changes::SourceRows) {
+        for (index, row) in self.rows.iter().enumerate() {
+            let node = &self.nodes[row.node];
+            let rendered = index..index + 1;
+            if let Some(key) = &row.key {
+                output.push((key.start..node.range.start, rendered.clone()));
+            }
+            let bytes = if row.closing {
+                node.range.end - 1..node.range.end
+            } else if self.count(row.node).is_some_and(|count| count > 0)
+                && !self.collapsed.contains(&row.node)
+            {
+                node.range.start..node.range.start + 1
+            } else {
+                node.range.clone()
+            };
+            output.push((bytes, rendered));
+        }
+    }
+
     pub fn render(&self, source: &str, dark: bool) -> Text<'static> {
         let key = Style::default()
             .fg(if dark {

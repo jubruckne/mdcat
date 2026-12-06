@@ -330,6 +330,28 @@ where
     I: Iterator<Item = Event<'e>>,
     W: Write,
 {
+    push_tty_with_code_markers(
+        settings,
+        environment,
+        resource_handler,
+        writer,
+        events,
+        table_columns,
+        false,
+    )
+}
+
+const CODE_BLOCK_MARKER: &str = "777;mdcat-code-block";
+
+fn push_tty_with_code_markers<'e>(
+    settings: &Settings,
+    environment: &Environment,
+    resource_handler: &dyn ResourceUrlHandler,
+    writer: &mut impl Write,
+    events: impl Iterator<Item = Event<'e>>,
+    table_columns: u16,
+    code_markers: bool,
+) -> Result<()> {
     use render::*;
     let table_settings = Settings {
         terminal_capabilities: terminal::capabilities::TerminalCapabilities {
@@ -371,6 +393,13 @@ where
                 data,
                 event,
             )?;
+            if code_markers && matches!(
+                &spacing_event,
+                Event::Start(pulldown_cmark::Tag::CodeBlock(kind))
+                    if !matches!(kind, pulldown_cmark::CodeBlockKind::Fenced(name) if name.eq_ignore_ascii_case("mermaid"))
+            ) {
+                write!(output, "\x1b]{CODE_BLOCK_MARKER}\x1b\\")?;
+            }
             spacing.write_event(writer, event_settings, &spacing_event, &output)?;
             Ok::<_, std::io::Error>(result)
         },

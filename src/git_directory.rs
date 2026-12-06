@@ -6,6 +6,27 @@ use std::{
     process::{Command, Stdio},
 };
 
+use anyhow::{Context, Result};
+
+pub(crate) fn git(root: &Path, args: &[&str], paths: &[PathBuf]) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .args(["--no-pager", "--literal-pathspecs", "-C"])
+        .arg(root)
+        .args(args)
+        .arg("--")
+        .args(paths)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .output()
+        .context("Could not run Git directory command")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "Git directory: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(out.stdout)
+}
+
 pub fn changed_entries(directory: &Path) -> HashSet<PathBuf> {
     let Ok(directory) = directory.canonicalize() else {
         return HashSet::new();

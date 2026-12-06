@@ -61,14 +61,49 @@ fn flush(rows: &mut Vec<Row>, old: &mut Vec<Cell>, new: &mut Vec<Cell>) {
         });
     }
 }
-fn hunk_starts(line: &str) -> Option<(usize, usize)> {
+fn hunk_positions(line: &str) -> Option<(&str, &str)> {
     let rest = line.strip_prefix("@@ -")?;
     let (old, rest) = rest.split_once(" +")?;
     let (new, _) = rest.split_once(" @@")?;
+    Some((old, new))
+}
+
+fn hunk_starts(line: &str) -> Option<(usize, usize)> {
+    let (old, new) = hunk_positions(line)?;
     Some((
         old.split(',').next()?.parse().ok()?,
         new.split(',').next()?.parse().ok()?,
     ))
+}
+
+/// With zero context, the hunk counts are exactly the removed and added lines.
+pub(crate) fn changed_hunk(line: &[u8]) -> Option<(usize, std::ops::Range<usize>)> {
+    if !line.starts_with(b"@@ -") {
+        return None;
+    }
+    let header = String::from_utf8_lossy(line);
+    let (old, new) = hunk_positions(&header)?;
+    let removed = old
+        .split_once(',')
+        .map_or("1", |(_, count)| count)
+        .parse()
+        .ok()?;
+    let (start, count) = new.split_once(',').unwrap_or((new, "1"));
+    let start = start.parse::<usize>().ok()?.saturating_sub(1);
+    let count = count.parse::<usize>().ok()?;
+    Some((removed, start..start.checked_add(count)?))
+}
+
+pub(crate) fn change_bar(added: usize, removed: usize, cells: usize) -> (usize, usize) {
+    let plus = if removed == 0 {
+        cells
+    } else if added == 0 {
+        0
+    } else {
+        let total = added + removed;
+        ((added * cells + total / 2) / total).clamp(1, cells - 1)
+    };
+    (plus, cells - plus)
 }
 fn filename(line: &str) -> String {
     let name = line.trim_matches('"');
@@ -419,14 +454,7 @@ impl DiffView {
             if file.added > 0 && file.removed > 0 {
                 cells = cells.max(2);
             }
-            let plus = if file.removed == 0 {
-                cells
-            } else if file.added == 0 {
-                0
-            } else {
-                ((file.added * cells + total / 2) / total).clamp(1, cells - 1)
-            };
-            let minus = cells - plus;
+            let (plus, minus) = change_bar(file.added, file.removed, cells);
             let binary = file.rows.iter().any(|row| matches!(row, Row::Note(text) if text.starts_with("Binary files ") || text == "GIT binary patch"));
             let count = if binary {
                 format!(" {:>count_digits$} ", "Bin")

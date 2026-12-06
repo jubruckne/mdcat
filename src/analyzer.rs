@@ -180,6 +180,11 @@ pub fn run(
             EnableBracketedPaste
         )?;
         let mut text = Text::default();
+        let mut file_changes_worker = crate::file_changes::Worker::default();
+        let mut highlighted_changes = None;
+        let mut rendered_source_rows = Vec::new();
+        let mut displayed_row_order = Vec::new();
+        let show_file_changes = !no_colour && !crossterm::style::Colored::ansi_color_disabled();
         let mut table_bounds = Vec::new();
         let mut table_rows = Vec::new();
         let mut markdown_table_bounds = Vec::new();
@@ -387,6 +392,7 @@ pub fn run(
                 }
             };
             if rendered_width != Some((width, table_width)) {
+                highlighted_changes = None;
                 let identity = (&document.path, &document.input);
                 if table_sort_document
                     .as_ref()
@@ -418,6 +424,8 @@ pub fn run(
                     &mut table_bounds,
                     &mut table_rows,
                     &table_sorts,
+                    (show_file_changes && document.file_changes.is_some())
+                        .then_some(&mut rendered_source_rows),
                 )?;
                 markdown_table_bounds = table_bounds
                     .iter()
@@ -434,11 +442,19 @@ pub fn run(
                     })
                     .cloned()
                     .collect();
+                displayed_row_order.clear();
+                if show_file_changes
+                    && document.file_changes.is_some()
+                    && !text_table_sorts.is_empty()
+                {
+                    displayed_row_order.extend(0..text.lines.len());
+                }
                 crate::table_chart::sort_text_tables(
                     &mut text,
                     &mut links,
                     &text_table_bounds,
                     &text_table_sorts,
+                    (!displayed_row_order.is_empty()).then_some(displayed_row_order.as_mut_slice()),
                 );
                 if document.is_directory
                     && selected
@@ -676,6 +692,55 @@ pub fn run(
             } else {
                 scroll
             };
+            let show_working_tree_status = document.language.as_deref() != Some("mermaid")
+                && document.diff.is_none()
+                && document.blame.is_none()
+                && document.file_history.is_none()
+                && document.tensor.is_none()
+                && document.image.is_none();
+            if show_working_tree_status && highlighted_changes.is_none() {
+                if let Some(changes) = &mut document.file_changes {
+                    file_changes_worker.poll(changes);
+                }
+                if let Some(changes) = document
+                    .file_changes
+                    .as_ref()
+                    .and_then(crate::file_changes::FileChanges::changes)
+                {
+                    let rows = if !show_file_changes {
+                        Vec::new()
+                    } else if document.json.is_some() {
+                        crate::file_changes::project(
+                            &changes.bytes,
+                            rendered_source_rows.iter().cloned(),
+                        )
+                    } else if document.language.is_some() {
+                        crate::file_changes::rendered_rows(
+                            &changes.lines,
+                            &document.source,
+                            &document.input,
+                            document.is_formatted(),
+                        )
+                    } else {
+                        crate::file_changes::project(
+                            &changes.lines,
+                            rendered_source_rows.iter().cloned(),
+                        )
+                    };
+                    highlighted_changes =
+                        Some(if displayed_row_order.is_empty() || rows.is_empty() {
+                            rows
+                        } else {
+                            crate::file_changes::project(
+                                &rows,
+                                displayed_row_order
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, &source)| (source..source + 1, index..index + 1)),
+                            )
+                        });
+                }
+            }
             if !query.open && !response.visible && link_picker.is_none() {
                 if let Some(view) = document.directory_view.as_mut() {
                     if view.selection_auto_scroll(mouse_position, area, std::time::Instant::now()) {
@@ -816,12 +881,22 @@ pub fn run(
                         }))
                         .collect::<Vec<_>>(),
                 );
-                frame.render_widget(
-                    Paragraph::new(visible).block(document_block_with_position(
-                        &titles[history.len()], &position_indicator, no_colour, true,
-                    )),
-                    area,
-                );
+                let title = &titles[history.len()];
+                let mut block = document_block_with_position(title, &position_indicator, no_colour, true);
+                if show_working_tree_status {
+                    if let Some(summary) = document.file_changes.as_ref()
+                        .and_then(crate::file_changes::FileChanges::changes)
+                        .and_then(|changes| file_change_title(changes, show_file_changes, settings.theme.is_dark))
+                        .filter(|summary| summary.width() + Line::raw(title.as_str()).width() + 4 < usize::from(area.width))
+                    {
+                        block = block.title_top(summary);
+                    }
+                }
+                frame.render_widget(Paragraph::new(visible).block(block), area);
+
+                if let Some(rows) = &highlighted_changes {
+                    draw_file_changes(frame, table_body_area, table_body_scroll, rows, settings.theme.is_dark);
+                }
 
                 if hover_allowed {
                     if let Some(mouse) = mouse_position.filter(|&(_, row)| pinned_mouse_row(row).is_none()) {
@@ -923,6 +998,10 @@ pub fn run(
                     let rect = ratatui::layout::Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), lines as u16);
                     frame.render_widget(Clear, rect);
                     frame.render_widget(Paragraph::new(Text::from(text.lines[first..first + lines].to_vec())), rect);
+                    if let Some(rows) = &highlighted_changes {
+                        let header = ratatui::layout::Rect::new(area.x, area.y, area.width, lines as u16 + 2);
+                        draw_file_changes(frame, header, first, rows, settings.theme.is_dark);
+                    }
                     if hover_allowed {
                         if let Some(mouse) = mouse_position {
                             crate::table_chart::highlight_pinned(frame, area, table_body_scroll, &table_bounds, (first, lines), mouse, no_colour || crossterm::style::Colored::ansi_color_disabled(), settings.theme.is_dark);
@@ -4039,6 +4118,70 @@ fn draw_source_line_highlight(
     );
 }
 
+fn draw_file_changes(
+    frame: &mut ratatui::Frame<'_>,
+    area: ratatui::layout::Rect,
+    scroll: usize,
+    rows: &[std::ops::Range<usize>],
+    dark: bool,
+) {
+    let end = scroll + usize::from(area.height.saturating_sub(2));
+    let first = rows.partition_point(|range| range.end <= scroll);
+    for range in rows[first..].iter().take_while(|range| range.start < end) {
+        let start = range.start.max(scroll);
+        let stop = range.end.min(end);
+        frame.buffer_mut().set_style(
+            ratatui::layout::Rect::new(
+                area.x + 2,
+                area.y + 1 + (start - scroll) as u16,
+                area.width.saturating_sub(4),
+                (stop - start) as u16,
+            ),
+            crate::diff_view::after_style(dark),
+        );
+    }
+}
+
+fn file_change_title(
+    changes: &crate::file_changes::Changes,
+    colour: bool,
+    dark: bool,
+) -> Option<Line<'static>> {
+    use ratatui::text::Span;
+
+    let total = changes.added + changes.removed;
+    if total == 0 {
+        return None;
+    }
+    let (added, removed) =
+        crate::diff_view::change_bar(changes.added, changes.removed, total.min(20));
+    let foreground = |style: Style| {
+        if colour {
+            Style {
+                fg: style.fg,
+                ..Style::default()
+            }
+        } else {
+            Style::default()
+        }
+    };
+    Some(
+        Line::from(vec![
+            Span::raw(format!("[{total} ")),
+            Span::styled(
+                "+".repeat(added),
+                foreground(crate::diff_view::after_style(dark)),
+            ),
+            Span::styled(
+                "-".repeat(removed),
+                foreground(crate::diff_view::before_style(dark)),
+            ),
+            Span::raw("]─"),
+        ])
+        .right_aligned(),
+    )
+}
+
 fn draw_link_highlights(
     frame: &mut ratatui::Frame<'_>,
     links: &[pulldown_cmark_mdcat::ratatui::LinkRegion],
@@ -4144,6 +4287,7 @@ fn render_document_with_table_width(
         &mut Vec::new(),
         &mut Vec::new(),
         &std::collections::HashMap::new(),
+        None,
     )
 }
 
@@ -4157,12 +4301,16 @@ fn render_document_with_selection_metadata(
     table_bounds: &mut pulldown_cmark_mdcat::ratatui::TableBounds,
     table_rows: &mut pulldown_cmark_mdcat::ratatui::TableRows,
     table_sorts: &std::collections::HashMap<usize, crate::table_chart::Sort>,
+    mut source_rows: Option<&mut crate::file_changes::SourceRows>,
 ) -> Result<(
     Text<'static>,
     Vec<pulldown_cmark_mdcat::ratatui::LinkRegion>,
 )> {
     table_bounds.clear();
     table_rows.clear();
+    if let Some(rows) = &mut source_rows {
+        rows.clear();
+    }
     if let Some(tensor) = &document.tensor {
         return Ok((tensor.render(settings.theme.is_dark), Vec::new()));
     }
@@ -4205,6 +4353,9 @@ fn render_document_with_selection_metadata(
         .as_ref()
         .filter(|_| !document.has_inline_gguf_metadata())
     {
+        if let Some(output) = source_rows {
+            json.source_rows(output);
+        }
         return Ok(discover_file_links(
             document,
             json.render(&document.source, settings.theme.is_dark),
@@ -4212,8 +4363,15 @@ fn render_document_with_selection_metadata(
         ));
     }
     if document.is_tsv_table() {
-        let events =
-            crate::table_chart::sort_markdown(mdcat::tsv::table_events(input), table_sorts);
+        let mut sources = crate::file_changes::MarkdownSources::default();
+        if source_rows.is_some() {
+            sources.table_lines = (0..input.lines().count()).map(Some).collect();
+        }
+        let events = crate::table_chart::sort_markdown_with_sources(
+            mdcat::tsv::table_events(input),
+            table_sorts,
+            source_rows.is_some().then_some(&mut sources.table_lines),
+        );
         let (text, links, tables, rows) =
             pulldown_cmark_mdcat::ratatui::push_linked_text_with_table_rows(
                 settings,
@@ -4222,6 +4380,9 @@ fn render_document_with_selection_metadata(
                 events.into_iter(),
                 table_width,
             )?;
+        if let Some(output) = source_rows {
+            sources.rendered(&rows, &[], output);
+        }
         *table_bounds = tables;
         *table_rows = rows;
         return Ok((text, links));
@@ -4234,12 +4395,25 @@ fn render_document_with_selection_metadata(
             MarkdownEvent::Text(input.into()),
             MarkdownEvent::End(TagEnd::CodeBlock),
         ];
-        let (text, links) = pulldown_cmark_mdcat::ratatui::push_linked_text(
+        let (mut text, mut links) = pulldown_cmark_mdcat::ratatui::push_linked_text(
             settings,
             &document.environment,
             resources,
             events.into_iter(),
         )?;
+        if !language.eq_ignore_ascii_case("mermaid")
+            && text.lines.first().is_some_and(|line| line.spans.is_empty())
+        {
+            // The standalone code block writes its own leading newline before the file.
+            text.lines.remove(0);
+            links.retain_mut(|link| match link.line.checked_sub(1) {
+                Some(line) => {
+                    link.line = line;
+                    true
+                }
+                None => false,
+            });
+        }
         return Ok(discover_file_links(document, text, links));
     }
     let parse_options = markdown_options(options.smart_punctuation);
@@ -4254,9 +4428,18 @@ fn render_document_with_selection_metadata(
     };
     let mut link_depth = 0usize;
     let mut link_target = None;
-    let parsed = crate::table_chart::sort_markdown(
-        Parser::new_ext(input, parse_options).collect(),
+    let (events, mut sources) = if source_rows.is_some() && !document.has_inline_gguf_metadata() {
+        crate::file_changes::MarkdownSources::parse(input, &document.source, parse_options)
+    } else {
+        (
+            Parser::new_ext(input, parse_options).collect(),
+            Default::default(),
+        )
+    };
+    let parsed = crate::table_chart::sort_markdown_with_sources(
+        events,
         table_sorts,
+        source_rows.is_some().then_some(&mut sources.table_lines),
     );
     let parsed = crate::table_diff::augment(parsed, document);
     let events = toc
@@ -4310,23 +4493,30 @@ fn render_document_with_selection_metadata(
             vec![event]
         })
         .map(|event| resolve_fragment(event, document));
+    let mut code_rows = Vec::new();
+    let code_markers = source_rows.is_some().then_some(&mut code_rows);
     let (mut text, mut links, mut tables, mut rows) = if options.emoji {
-        pulldown_cmark_mdcat::ratatui::push_linked_text_with_table_rows(
+        pulldown_cmark_mdcat::ratatui::push_linked_text_with_source_rows(
             settings,
             &document.environment,
             resources,
             substitute_emoji(events),
             table_width,
+            code_markers,
         )?
     } else {
-        pulldown_cmark_mdcat::ratatui::push_linked_text_with_table_rows(
+        pulldown_cmark_mdcat::ratatui::push_linked_text_with_source_rows(
             settings,
             &document.environment,
             resources,
             events,
             table_width,
+            code_markers,
         )?
     };
+    if let Some(output) = source_rows {
+        sources.rendered(&rows, &code_rows, output);
+    }
     if document.has_inline_gguf_metadata() {
         expand_tensor_row_links(&mut links, &rows, usize::from(table_width));
         for &(first, last) in &rows {
@@ -4515,35 +4705,14 @@ fn anchor_line_with_table_width(
     }
     if document.language.is_some() {
         if let Some(line) = crate::navigation::source_line(anchor) {
-            // Code blocks preserve one rendered row per source line. Determine the
-            // theme's leading border/spacing separately from its source contents.
-            let marker = "MDCAT_SOURCE_LINE_POSITION";
-            let (probe, _) = render_document_with_table_width(
-                document,
-                &format!("{marker}\n"),
-                settings,
-                resources,
-                options,
-                table_width,
-            )?;
-            let offset = probe
-                .lines
-                .iter()
-                .position(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect::<String>()
-                        .contains(marker)
-                })
-                .unwrap_or(0);
+            // Source rows start at the first displayed row and preserve newlines.
             let line = line.min(document.source.lines().count().max(1));
             let row = if document.is_formatted() {
                 formatted_line_position(&document.source, &document.input, line - 1)
             } else {
                 line - 1
             };
-            return Ok(Some(offset + row));
+            return Ok(Some(row));
         }
     }
     let anchor = percent_encoding::percent_decode_str(anchor).decode_utf8_lossy();
@@ -5798,6 +5967,7 @@ mod tests {
         };
         let mut bounds = Vec::new();
         let mut rows = Vec::new();
+        let mut sources = Vec::new();
         let sorts = std::collections::HashMap::from([(
             0,
             crate::table_chart::Sort {
@@ -5815,12 +5985,17 @@ mod tests {
             &mut bounds,
             &mut rows,
             &sorts,
+            Some(&mut sources),
         )
         .unwrap();
         assert_eq!(rows.len(), 3);
         assert!(text.lines[rows[0].0].to_string().contains("Crate"));
         assert!(text.lines[rows[1].0].to_string().contains("anyhow"));
         assert!(text.lines[rows[2].0].to_string().contains("clap"));
+        assert_eq!(
+            crate::file_changes::project(&[1..2], sources),
+            Vec::from([rows[2].0..rows[2].1 + 1]),
+        );
         assert!(crate::table_chart::pinned_header(&text, &bounds, rows[2].0, 5).is_some());
 
         document.show_source(options);
@@ -5829,6 +6004,58 @@ mod tests {
             document.input,
             "Crate   Version\nclap    4.6.10\nanyhow  1.0.105\n"
         );
+    }
+
+    #[test]
+    fn markdown_change_rows_follow_sorted_wrapped_tables_and_fenced_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("changes.md");
+        let source = "---\ntitle: Report\n---\n\n| Key | Details |\n| --- | --- |\n| zebra | many words that need more than one line |\n| apple | unchanged |\n\n> ```json\n> {\n>   \"keep\": 1,\n>   \"changed\": 42\n> }\n> ```\n";
+        std::fs::write(&path, source).unwrap();
+        let options = mdcat::RenderOptions {
+            frontmatter: true,
+            ..Default::default()
+        };
+        let document = crate::navigation::Document::load(path, options).unwrap();
+        let syntax = two_face::syntax::extra_newlines();
+        let settings = Settings {
+            terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
+            terminal_size: Default::default(),
+            syntax_set: &syntax,
+            theme: Default::default(),
+            syntax_theme: None,
+        };
+        let sorts = std::collections::HashMap::from([(
+            1,
+            crate::table_chart::Sort {
+                column: 0,
+                descending: false,
+            },
+        )]);
+        let mut table_rows = Vec::new();
+        let mut sources = Vec::new();
+        let (text, _) = render_document_with_selection_metadata(
+            &document,
+            &document.input,
+            &settings,
+            &pulldown_cmark_mdcat::resources::NoopResourceHandler,
+            options,
+            25,
+            &mut Vec::new(),
+            &mut table_rows,
+            &sorts,
+            Some(&mut sources),
+        )
+        .unwrap();
+        let ranges = crate::file_changes::project(&[6..7, 12..13], sources);
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges[0].len() > 1);
+        assert!(text.lines[ranges[0].start].to_string().contains("zebra"));
+        assert!(text.lines[table_rows[3].0].to_string().contains("apple"));
+        assert_eq!(ranges[1].len(), 1);
+        assert!(text.lines[ranges[1].start]
+            .to_string()
+            .contains("\"changed\": 42"));
     }
 
     #[test]
@@ -5869,6 +6096,7 @@ mod tests {
                 &mut tables,
                 &mut rows,
                 &std::collections::HashMap::new(),
+                None,
             )
             .unwrap();
             assert!(!text
@@ -5937,6 +6165,7 @@ mod tests {
             &mut table_bounds,
             &mut table_rows,
             &sorts,
+            None,
         )
         .unwrap();
         let beta = links
@@ -6020,6 +6249,7 @@ mod tests {
             &mut bounds,
             &mut Vec::new(),
             &std::collections::HashMap::new(),
+            None,
         )
         .unwrap();
         let (row, ranges) = &bounds[1];
@@ -6370,13 +6600,43 @@ mod tests {
                 &code.path,
                 code.input.clone().into(),
                 1,
-                row - requested.min(200) + 1,
+                row - (requested.min(200) - 1),
                 &text,
                 (row, ratatui::layout::Rect::new(0, 0, 80, 12)),
                 (6, 1),
             );
             assert!(target.is_some());
             assert_eq!(target.unwrap().line, requested.min(200) - 1);
+        }
+    }
+
+    #[test]
+    fn source_view_keeps_only_the_files_own_leading_blank_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let syntax = two_face::syntax::extra_newlines();
+        let settings = Settings {
+            terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
+            terminal_size: Default::default(),
+            syntax_set: &syntax,
+            theme: Default::default(),
+            syntax_theme: None,
+        };
+        let options = mdcat::RenderOptions::default();
+        let resources = pulldown_cmark_mdcat::resources::NoopResourceHandler;
+        for extension in ["toml", "txt", "md"] {
+            let path = dir.path().join(format!("test.{extension}"));
+            for prefix in ["", "\n", "\n\n"] {
+                std::fs::write(&path, format!("{prefix}[package]\nname = \"test\"\n")).unwrap();
+                let mut document =
+                    crate::navigation::Document::load(path.clone(), options).unwrap();
+                document.show_source(options);
+                let (text, _) =
+                    render_document(&document, &document.input, &settings, &resources, options)
+                        .unwrap();
+                let start = prefix.len();
+                assert!(text.lines[..start].iter().all(|line| line.width() == 0));
+                assert_eq!(text.lines[start].to_string(), "[package]");
+            }
         }
     }
 

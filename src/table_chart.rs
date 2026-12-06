@@ -117,6 +117,7 @@ pub fn sort_text_tables(
     links: &mut [pulldown_cmark_mdcat::ratatui::LinkRegion],
     bounds: &TableBounds,
     sorts: &HashMap<usize, Sort>,
+    mut displayed_order: Option<&mut [usize]>,
 ) {
     let mut first = 0;
     let mut table = 0;
@@ -159,6 +160,11 @@ pub fn sort_text_tables(
                 for (&slot, line) in slots.iter().zip(lines) {
                     text.lines[slot] = line;
                 }
+                if let Some(order) = displayed_order.as_deref_mut() {
+                    for (&slot, (row, _)) in slots.iter().zip(&rows) {
+                        order[slot] = *row;
+                    }
+                }
                 for link in links.iter_mut() {
                     if let Some(index) = rows.iter().position(|(row, _)| *row == link.line) {
                         link.line = slots[index];
@@ -172,13 +178,23 @@ pub fn sort_text_tables(
 }
 
 /// Sort complete Markdown row event sequences, retaining inline links and styling.
-pub fn sort_markdown<'a>(events: Vec<Event<'a>>, sorts: &HashMap<usize, Sort>) -> Vec<Event<'a>> {
+#[cfg(test)]
+fn sort_markdown<'a>(events: Vec<Event<'a>>, sorts: &HashMap<usize, Sort>) -> Vec<Event<'a>> {
+    sort_markdown_with_sources(events, sorts, None)
+}
+
+pub(crate) fn sort_markdown_with_sources<'a>(
+    events: Vec<Event<'a>>,
+    sorts: &HashMap<usize, Sort>,
+    mut source_rows: Option<&mut [Option<usize>]>,
+) -> Vec<Event<'a>> {
     if sorts.is_empty() {
         return events;
     }
     let mut output = Vec::with_capacity(events.len());
     let mut events = events.into_iter();
     let mut table_index = 0;
+    let mut source_row = 0;
     while let Some(event) = events.next() {
         if !matches!(event, Event::Start(Tag::Table(_))) {
             output.push(event);
@@ -187,11 +203,11 @@ pub fn sort_markdown<'a>(events: Vec<Event<'a>>, sorts: &HashMap<usize, Sort>) -
         output.push(event);
         let sort = sorts.get(&table_index).copied();
         table_index += 1;
-        let mut rows: Vec<(String, Vec<Event<'a>>)> = Vec::new();
+        let mut rows = Vec::<(String, Vec<Event<'a>>, Option<usize>)>::new();
         while let Some(event) = events.next() {
             if matches!(event, Event::End(TagEnd::Table)) {
                 if let Some(sort) = sort {
-                    let numeric = rows.iter().all(|(key, _)| number(key).is_some());
+                    let numeric = rows.iter().all(|(key, _, _)| number(key).is_some());
                     rows.sort_by(|a, b| {
                         let ordering = if numeric {
                             number(&a.0).unwrap().total_cmp(&number(&b.0).unwrap())
@@ -204,14 +220,29 @@ pub fn sort_markdown<'a>(events: Vec<Event<'a>>, sorts: &HashMap<usize, Sort>) -
                             ordering
                         }
                     });
+                    let first = source_row - rows.len();
+                    if let Some(sources) = source_rows
+                        .as_deref_mut()
+                        .and_then(|sources| sources.get_mut(first..source_row))
+                    {
+                        for (source, row) in sources.iter_mut().zip(&rows) {
+                            *source = row.2;
+                        }
+                    }
                 }
-                for (_, row) in rows.drain(..) {
+                for (_, row, _) in rows.drain(..) {
                     output.extend(row);
                 }
                 output.push(event);
                 break;
             }
             if matches!(event, Event::Start(Tag::TableRow)) {
+                let source = source_rows
+                    .as_deref()
+                    .and_then(|rows| rows.get(source_row))
+                    .copied()
+                    .flatten();
+                source_row += 1;
                 let mut row = vec![event];
                 let mut key = String::new();
                 let mut column = 0;
@@ -236,8 +267,11 @@ pub fn sort_markdown<'a>(events: Vec<Event<'a>>, sorts: &HashMap<usize, Sort>) -
                         break;
                     }
                 }
-                rows.push((key.trim().to_owned(), row));
+                rows.push((key.trim().to_owned(), row, source));
             } else {
+                if matches!(event, Event::Start(Tag::TableHead)) {
+                    source_row += 1;
+                }
                 output.push(event);
             }
         }
@@ -2228,7 +2262,7 @@ mod tests {
                 descending: false,
             },
         );
-        sort_text_tables(&mut text, &mut [], &bounds, &sorts);
+        sort_text_tables(&mut text, &mut [], &bounds, &sorts, None);
         assert!(text.lines[3].to_string().contains("Spiral 1m"));
         assert!(text.lines[4].to_string().contains("Spiral 512k"));
     }

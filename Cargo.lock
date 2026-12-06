@@ -1785,6 +1785,7 @@ dependencies = [
  "sha2",
  "shell-words",
  "signal-hook",
+ "similar",
  "similar-asserts",
  "syntect",
  "tempfile",

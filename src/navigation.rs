@@ -24,6 +24,7 @@ pub struct Document {
     pub is_directory: bool,
     pub directory_view: Option<crate::directory_view::DirectoryView>,
     pub directory_changes: std::collections::HashSet<PathBuf>,
+    pub file_changes: Option<crate::file_changes::FileChanges>,
     project_root: Option<PathBuf>,
     pub commits: crate::git_links::GitLinks,
 }
@@ -217,6 +218,7 @@ impl Document {
                 is_directory: false,
                 directory_view: None,
                 directory_changes: Default::default(),
+                file_changes: None,
                 commits: crate::git_links::GitLinks::new(project_root.clone()),
                 project_root,
             });
@@ -233,7 +235,18 @@ impl Document {
         if source.contains('\0') {
             bail!("{} contains binary data", path.display());
         }
-        Self::from_source(path, source, options)
+        let mut document = Self::from_source(path, source, options)?;
+        if !document.has_inline_gguf_metadata() {
+            if let Some(root) = &document.project_root {
+                document.file_changes = crate::file_changes::FileChanges::new(
+                    &document.path,
+                    root,
+                    &metadata,
+                    document.json.is_some(),
+                );
+            }
+        }
+        Ok(document)
     }
 
     pub fn from_source(
@@ -375,6 +388,7 @@ impl Document {
             is_directory: false,
             directory_view: None,
             directory_changes: Default::default(),
+            file_changes: None,
             title,
             project_root,
             language,
@@ -477,6 +491,7 @@ impl Document {
             is_directory: true,
             directory_view,
             directory_changes,
+            file_changes: None,
             project_root,
             commits,
         })
@@ -579,6 +594,7 @@ impl Document {
             is_directory: false,
             directory_view: None,
             directory_changes: Default::default(),
+            file_changes: None,
             project_root: self.project_root.clone(),
             commits: crate::git_links::GitLinks::new(Some(root.clone())),
         })
@@ -690,6 +706,7 @@ impl Document {
             is_directory: false,
             directory_view: None,
             directory_changes: Default::default(),
+            file_changes: None,
             source,
             environment: Environment::for_local_directory(&root)?,
             language: Some("diff".into()),

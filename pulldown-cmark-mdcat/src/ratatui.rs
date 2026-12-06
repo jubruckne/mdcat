@@ -897,6 +897,25 @@ pub fn push_linked_text_with_table_rows<'e, I>(
 where
     I: Iterator<Item = Event<'e>>,
 {
+    push_linked_text_with_source_rows(
+        settings,
+        environment,
+        resource_handler,
+        events,
+        table_columns,
+        None,
+    )
+}
+
+/// Also record the first displayed row of each literal or syntax-highlighted code block.
+pub fn push_linked_text_with_source_rows<'e>(
+    settings: &Settings,
+    environment: &Environment,
+    resource_handler: &dyn ResourceUrlHandler,
+    events: impl Iterator<Item = Event<'e>>,
+    table_columns: u16,
+    code_rows: Option<&mut Vec<usize>>,
+) -> Result<(Text<'static>, Vec<LinkRegion>, TableBounds, TableRows)> {
     let tty_settings = Settings {
         terminal_capabilities: TerminalProgram::Ansi.capabilities(),
         terminal_size: settings.terminal_size,
@@ -905,27 +924,29 @@ where
         syntax_theme: settings.syntax_theme.clone(),
     };
     let mut output = Vec::new();
-    crate::push_tty_with_table_width(
+    crate::push_tty_with_code_markers(
         &tty_settings,
         environment,
         resource_handler,
         &mut output,
         events,
         table_columns,
+        code_rows.is_some(),
     )?;
     let output =
         String::from_utf8(output).map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
-    Ok(ansi_to_linked_text_with_tables(&output))
+    Ok(ansi_to_linked_text_with_tables(&output, code_rows))
 }
 
 #[cfg(test)]
 fn ansi_to_linked_text(input: &str) -> (Text<'static>, Vec<LinkRegion>) {
-    let (text, links, _, _) = ansi_to_linked_text_with_tables(input);
+    let (text, links, _, _) = ansi_to_linked_text_with_tables(input, None);
     (text, links)
 }
 
 fn ansi_to_linked_text_with_tables(
     input: &str,
+    mut code_rows: Option<&mut Vec<usize>>,
 ) -> (Text<'static>, Vec<LinkRegion>, TableBounds, TableRows) {
     let mut tables = Vec::new();
     let mut table_rows: TableRows = Vec::new();
@@ -957,6 +978,11 @@ fn ansi_to_linked_text_with_tables(
             '\x1b' => {
                 builder.flush_span(style);
                 if let Some(osc) = parse_escape(&mut chars, &mut style) {
+                    if osc == crate::CODE_BLOCK_MARKER {
+                        if let Some(rows) = code_rows.as_deref_mut() {
+                            rows.push(builder.lines.len());
+                        }
+                    }
                     if let Some(index) = osc
                         .strip_prefix("777;mdcat-table-row;")
                         .and_then(|s| s.parse::<usize>().ok())
@@ -1527,6 +1553,7 @@ mod tests {
     fn table_metadata_tracks_unicode_columns_without_changing_text() {
         let (text, links, bounds, _) = ansi_to_linked_text_with_tables(
             "  \x1b]777;mdcat-table;4,5\x1b\\ 界   hello \n\x1b]777;mdcat-table;\x1b\\after\n",
+            None,
         );
         assert_eq!(text.lines[0].to_string(), "   界   hello ");
         assert!(links.is_empty());
