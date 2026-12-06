@@ -42,12 +42,12 @@ resvg = { version = "0.50.0", optional = true, default-features = false, feature
 image = { version = "0.25.1", optional = true }
 unicodeit = "0.2.1"
 png = "0.18.1"
-ratex-parser = "0.1.11"
-ratex-layout = "0.1.11"
-ratex-render = { version = "0.1.11", features = ["embed-fonts"] }
-ratex-types = "0.1.11"
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-types = "0.1.16"
 ratatui = { version = "0.30", optional = true, default-features = false }
-ratatui-image = { version = "11.1", optional = true, default-features = false, features = ["image-defaults", "crossterm"] }
+ratatui-image = { version = "12.0.0", optional = true, default-features = false, features = ["image-defaults", "crossterm"] }
 two-face = { version = "0.5.1", optional = true, default-features = false, features = ["syntect-fancy"] }
 merman = { version = "=0.12.1", default-features = false, features = ["all-diagrams", "ascii", "layout-cytoscape", "layout-dagre", "svg"] }
 serde_json = "1"
