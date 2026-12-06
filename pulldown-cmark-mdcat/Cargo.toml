@@ -26,7 +26,7 @@ name = "ratatui"
 required-features = ["ratatui-demo"]
 
 [dependencies]
-base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 anstyle = { version = "1.0.7", default-features = false }
 mime = { workspace = true }
 pulldown-cmark = { workspace = true }
@@ -34,7 +34,7 @@ syntect = { workspace = true, features = ["parsing", "regex-fancy"] }
 textwrap = { version = "0.16.1", default-features = false, features = ["unicode-linebreak", "unicode-width"] }
 tracing = { workspace = true }
 url = { workspace = true }
-gethostname = "0.5.0"
+gethostname = "1.1.0"
 
 # Optional for svg support
 resvg = { version = "0.43.0", optional = true, default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
