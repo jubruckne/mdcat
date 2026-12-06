@@ -25,10 +25,6 @@ ignore = [
     # support. No direct dependency and no upgrade path (harfrust migration not yet
     # available in resvg).
     "RUSTSEC-2026-0206",
-    # cgmath is unmaintained; pulled in transitively via merman-render -> roughr-merman ->
-    # svg_path_ops for Mermaid diagram layout. No direct dependency and no upgrade path
-    # available yet.
-    "RUSTSEC-2026-0196",
     # unsafe-libyaml is unmaintained; pulled in transitively via merman-core -> serde_yaml for
     # Mermaid diagram parsing. No direct dependency and no safe upgrade available.
     "RUSTSEC-2024-0449",
@@ -49,6 +45,12 @@ allow = [
     "ISC",
     "CC0-1.0",
 ]
+exceptions = [
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] }, # notify's file hashing dependency
+]
 
 [bans]
 multiple-versions = "allow"
+
+[sources]
+allow-git = ["https://github.com/ratatui/ratatui"] # Pinned fix for halfwidth katakana

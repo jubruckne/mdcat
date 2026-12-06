@@ -23,7 +23,7 @@ clap_complete = "4.5.28"
 ignore = "0.4.31"
 image = "0.25.1"
 mime = { workspace = true}
-notify = "8.2.0"
+notify = "9.0.0"
 oxidot = "0.1.0"
 percent-encoding = "2.3"
 pulldown-cmark = { workspace = true, features = ['simd'] }
@@ -53,7 +53,7 @@ memmap2 = "0.9.12"
 half = "2.7.1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.30", features = ["fs", "term"] }
+nix = { version = "0.32", features = ["fs", "term"] }
 
 [dev-dependencies]
 similar-asserts = { workspace = true }
@@ -108,6 +108,11 @@ url = "2.5.2"
 # Our own crates; pinned to an exact version because we release all of this repo
 # in a single version. cargo release takes care of updating these.
 pulldown-cmark-mdcat = { version = "=2.19.0", path = "pulldown-cmark-mdcat", default-features = false }
+
+[patch.crates-io]
+# Merman requires unicode-width 0.2.3. Apply Ratatui's upstream fix for counting
+# halfwidth katakana marks until a version of ratatui-core ships it.
+ratatui-core = { git = "https://github.com/ratatui/ratatui.git", rev = "587fc351e6feb083ad45fbe477dc212f86760850" }
 
 [workspace.metadata.release]
 allow-branch = ["main"]

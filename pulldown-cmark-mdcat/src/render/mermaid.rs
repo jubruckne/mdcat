@@ -5,11 +5,11 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 use anstyle::Style;
-use merman::ascii::{AsciiRenderOptions, HeadlessAsciiRenderer};
-use merman::render::{
-    HeadlessRenderer, HostThemeOutput, HostThemePipelinePreset, HostThemeProfile,
-    HostThemeRootBackground,
-};
+use merman::ascii::AsciiRenderOptions;
+use merman::svg::SvgPipeline;
+use merman::theme::{Appearance, Color, ThemeCompiler, ThemeSelection};
+use merman::{MermaidConfig, Renderer};
+use serde_json::json;
 
 use crate::resources::svg::render_svg_to_png_scaled;
 use crate::terminal::TerminalSize;
@@ -39,7 +39,7 @@ const MERMAID_RASTER_SCALE_DEFAULT: f32 = 1.3;
 /// Diagram types we don't otherwise touch (flowchart, sequence, ...) get this size unless
 /// something above them in the config chain overrides it. Some diagram types read their font
 /// sizes from a different, diagram-specific config namespace instead of `themeVariables.fontSize`
-/// (see [`apply_diagram_specific_config`]) and default to a smaller value there — this constant
+/// (see [`mermaid_site_config`]) and default to a smaller value there — this constant
 /// is the target we bring them back up to, so every diagram type reads the same body text size.
 const MERMAID_BASE_FONT_SIZE: f64 = 16.0;
 
@@ -80,116 +80,173 @@ fn style_to_css_hex(style: &Style) -> String {
     )
 }
 
-/// Fills in `site_config`/`theme_variables` for diagram types that don't (fully) read the
-/// theme's normal `themeVariables.fontSize`/`textColor`, so their output matches every other
-/// diagram type instead of using Mermaid's own smaller/mismatched built-in defaults.
-///
-/// `gantt`/`quadrantChart` read font sizes from their own top-level config namespace instead of
-/// `themeVariables.fontSize`, which `HostThemeProfile` never populates — so without this they
-/// default to a visibly smaller size than every other diagram type. `journey` sets one flat text
-/// color for every task label regardless of that task's own (always light, pastel) background
-/// fill, so our theme's dark-mode `textColor` (light, for contrast against a *dark* canvas)
-/// renders as light-on-light there; pin it to a fixed dark color that reads on journey's palette
-/// regardless of our overall theme.
-fn apply_diagram_specific_config(profile: &mut HostThemeProfile, diagram_type: &str) {
+/// Override the smaller font defaults that Gantt and quadrant charts read from their own config.
+fn mermaid_site_config(diagram_type: &str) -> MermaidConfig {
+    let mut config = MermaidConfig::default();
     match diagram_type {
-        "gantt" => {
-            profile.site_config.insert(
-                "gantt".to_string(),
-                serde_json::json!({
-                    "fontSize": MERMAID_BASE_FONT_SIZE,
-                    "sectionFontSize": MERMAID_BASE_FONT_SIZE,
-                }),
-            );
-        }
-        "quadrantChart" => {
-            profile.site_config.insert(
-                "quadrantChart".to_string(),
-                serde_json::json!({
-                    "titleFontSize": MERMAID_BASE_FONT_SIZE * 1.25,
-                    "xAxisLabelFontSize": MERMAID_BASE_FONT_SIZE,
-                    "yAxisLabelFontSize": MERMAID_BASE_FONT_SIZE,
-                    "quadrantLabelFontSize": MERMAID_BASE_FONT_SIZE,
-                    "pointLabelFontSize": MERMAID_BASE_FONT_SIZE * 0.85,
-                }),
-            );
-        }
-        "journey" => {
-            profile
-                .theme_variables
-                .insert("textColor".to_string(), serde_json::json!("#1f2937"));
-        }
+        "gantt" => config.set_value(
+            "gantt",
+            json!({
+                "fontSize": MERMAID_BASE_FONT_SIZE,
+                "sectionFontSize": MERMAID_BASE_FONT_SIZE,
+            }),
+        ),
+        "quadrantChart" => config.set_value(
+            "quadrantChart",
+            json!({
+                "titleFontSize": MERMAID_BASE_FONT_SIZE * 1.25,
+                "xAxisLabelFontSize": MERMAID_BASE_FONT_SIZE,
+                "yAxisLabelFontSize": MERMAID_BASE_FONT_SIZE,
+                "quadrantLabelFontSize": MERMAID_BASE_FONT_SIZE,
+                "pointLabelFontSize": MERMAID_BASE_FONT_SIZE * 0.85,
+            }),
+        ),
         _ => {}
     }
+    config
 }
 
-/// Picks merman's `HostThemeProfile` preset constructor matching a [`MermaidPalette`] choice.
-///
-/// `is_dark` disambiguates `Generic`, the only variant without a dedicated dark/light preset
-/// pair of its own; every other variant already implies an appearance.
-fn base_profile_for(palette: MermaidPalette, is_dark: bool) -> HostThemeProfile {
+struct ThemeColors {
+    canvas: &'static str,
+    surface: &'static str,
+    container: &'static str,
+    text: &'static str,
+    border: &'static str,
+    callout: &'static str,
+    series: [&'static str; 8],
+}
+
+fn theme_colors(palette: MermaidPalette, is_dark: bool) -> ThemeColors {
     match palette {
-        MermaidPalette::Generic if is_dark => HostThemeProfile::editor_dark(),
-        MermaidPalette::Generic => HostThemeProfile::editor_light(),
-        MermaidPalette::OneDark => HostThemeProfile::one_dark(),
-        MermaidPalette::GruvboxDark => HostThemeProfile::gruvbox_dark(),
-        MermaidPalette::GruvboxLight => HostThemeProfile::gruvbox_light(),
-        MermaidPalette::AyuDark => HostThemeProfile::ayu_dark(),
-        MermaidPalette::AyuLight => HostThemeProfile::ayu_light(),
+        MermaidPalette::Generic if is_dark => ThemeColors {
+            canvas: "#0f172a",
+            surface: "#111827",
+            container: "#1e293b",
+            text: "#e5e7eb",
+            border: "#475569",
+            callout: "#422006",
+            series: [
+                "#60a5fa", "#34d399", "#f59e0b", "#c084fc", "#22d3ee", "#fb7185", "#facc15",
+                "#a3e635",
+            ],
+        },
+        MermaidPalette::Generic => ThemeColors {
+            canvas: "#ffffff",
+            surface: "#f8fafc",
+            container: "#f1f5f9",
+            text: "#0f172a",
+            border: "#94a3b8",
+            callout: "#fff7ed",
+            series: [
+                "#2563eb", "#059669", "#d97706", "#7c3aed", "#0891b2", "#be123c", "#a16207",
+                "#65a30d",
+            ],
+        },
+        MermaidPalette::OneDark => ThemeColors {
+            canvas: "#282c34",
+            surface: "#21252b",
+            container: "#2c313a",
+            text: "#abb2bf",
+            border: "#3e4451",
+            callout: "#3a2f1b",
+            series: [
+                "#61afef", "#98c379", "#e5c07b", "#c678dd", "#56b6c2", "#e06c75", "#d19a66",
+                "#be5046",
+            ],
+        },
+        MermaidPalette::GruvboxDark => ThemeColors {
+            canvas: "#282828",
+            surface: "#3c3836",
+            container: "#3c3836",
+            text: "#ebdbb2",
+            border: "#665c54",
+            callout: "#3c3836",
+            series: [
+                "#83a598", "#b8bb26", "#fabd2f", "#d3869b", "#8ec07c", "#fb4934", "#fe8019",
+                "#689d6a",
+            ],
+        },
+        MermaidPalette::GruvboxLight => ThemeColors {
+            canvas: "#fbf1c7",
+            surface: "#f2e5bc",
+            container: "#ebdbb2",
+            text: "#3c3836",
+            border: "#d5c4a1",
+            callout: "#f2e5bc",
+            series: [
+                "#458588", "#98971a", "#d79921", "#b16286", "#689d6a", "#cc241d", "#d65d0e",
+                "#427b58",
+            ],
+        },
+        MermaidPalette::AyuDark => ThemeColors {
+            canvas: "#0b0e14",
+            surface: "#11151c",
+            container: "#1f2430",
+            text: "#bfbdb6",
+            border: "#343b48",
+            callout: "#332a14",
+            series: [
+                "#59c2ff", "#aad94c", "#ffb454", "#d2a6ff", "#95e6cb", "#f07178", "#f29668",
+                "#39bae6",
+            ],
+        },
+        MermaidPalette::AyuLight => ThemeColors {
+            canvas: "#fafafa",
+            surface: "#f3f4f5",
+            container: "#f3f4f5",
+            text: "#5c6773",
+            border: "#d9d7ce",
+            callout: "#fff3bf",
+            series: [
+                "#55b4d4", "#86b300", "#ffaa33", "#a37acc", "#4cbf99", "#f07171", "#f2ae49",
+                "#399ee6",
+            ],
+        },
     }
 }
 
-/// Host theme profile for rendering a Mermaid diagram to PNG, plus the theme's own canvas text
-/// color (the preset's `roles.text`, before any diagram-specific override) for use by
-/// post-processing fixes that need to restore it (see [`fix_journey_title_and_legend_fill`]).
-///
-/// Based on the merman preset [`base_profile_for`] picks for the theme's [`MermaidPalette`]
-/// (contrast-paired fill/text/border colors); only `line` is re-tinted with `mermaid_style`,
-/// since overriding every role with one accent color breaks the pairing (e.g. accent-on-accent
-/// text). Font size is deliberately left alone here (see [`raster_scale_for`]) except for the
-/// per-type fixups in [`apply_diagram_specific_config`].
-fn host_theme_profile(
-    mermaid_style: &Style,
-    is_dark: bool,
-    mermaid_palette: MermaidPalette,
-    diagram_type: &str,
-) -> (HostThemeProfile, String) {
-    let mut profile = base_profile_for(mermaid_palette, is_dark);
-    let canvas_text_color = profile
-        .roles
-        .text
-        .clone()
-        .unwrap_or_else(|| if is_dark { "#e5e7eb" } else { "#0f172a" }.to_string());
-    profile.roles.line = Some(style_to_css_hex(mermaid_style));
-    profile.output = HostThemeOutput {
-        pipeline: HostThemePipelinePreset::ResvgSafe,
-        root_background: HostThemeRootBackground::None,
-        ..profile.output
+fn mermaid_theme(colors: &ThemeColors, accent: &str, is_dark: bool) -> Option<ThemeSelection> {
+    let appearance = if is_dark {
+        Appearance::Dark
+    } else {
+        Appearance::Light
     };
-    extend_series_palette(&mut profile);
-    apply_diagram_specific_config(&mut profile, diagram_type);
-    (profile, canvas_text_color)
-}
-
-/// Extends a profile's `series_palette` to `SERIES_PALETTE_MIN_LEN` entries by cycling its own
-/// colors, so mindmap/timeline diagrams with more top-level sections than the preset's original
-/// (8-color) palette don't fall back to a hardcoded, uncontrasted black/white for the extra
-/// sections. merman computes each section's node/text contrast per palette entry
-/// (`readable_text_color`) up to a 12-section limit; only sections *beyond* the palette length
-/// hit that fallback, so repeating already-contrasted colors (rather than needing new hand-picked
-/// ones) is enough to avoid it — colors repeat past the 9th section, which is preferable to
-/// unreadable ones.
-const SERIES_PALETTE_MIN_LEN: usize = 12;
-
-fn extend_series_palette(profile: &mut HostThemeProfile) {
-    if profile.series_palette.is_empty() {
-        return;
-    }
-    let original_len = profile.series_palette.len();
-    while profile.series_palette.len() < SERIES_PALETTE_MIN_LEN {
-        let next = profile.series_palette[profile.series_palette.len() % original_len].clone();
-        profile.series_palette.push(next);
-    }
+    let appearance_name = if is_dark { "dark" } else { "light" };
+    // Mindmaps and timelines can use up to 12 colors before repeating the palette.
+    let series = colors
+        .series
+        .iter()
+        .copied()
+        .cycle()
+        .take(12)
+        .collect::<Vec<_>>();
+    let document = json!({
+        "schema_version": 2,
+        "default_appearance": appearance,
+        "appearances": {
+            (appearance_name): {
+                "seed": {
+                    "canvas": colors.canvas,
+                    "surface": colors.surface,
+                    "ink": colors.text,
+                    "accent": accent,
+                    "callout": colors.callout,
+                },
+                "roles": {
+                    "surface.container": colors.container,
+                    "stroke.border": colors.border,
+                    "stroke.connector": accent,
+                },
+                "data": { "fill": series },
+            },
+        },
+        "typography": { "base_size_px": 14 },
+    });
+    let theme = ThemeCompiler::new()
+        .compile_json(document.to_string().as_bytes(), Some(appearance))
+        .inspect_err(|error| tracing::debug!(%error, "Failed to compile Mermaid theme"))
+        .ok()?;
+    Some(ThemeSelection::compiled(theme))
 }
 
 /// Clamps negative `stroke-width` CSS values to a small positive minimum.
@@ -259,10 +316,19 @@ fn fix_unstyled_arrowhead_marker(svg: &str, accent: &str) -> String {
     let Some(marker_idx) = svg.find(MARKER) else {
         return svg.to_string();
     };
-    let Some(path_rel_idx) = svg[marker_idx..].find("<path ") else {
+    let Some((marker, _)) = svg[marker_idx..].split_once("</marker>") else {
         return svg.to_string();
     };
-    let insert_at = marker_idx + path_rel_idx + "<path ".len();
+    let Some((before_path, path)) = marker.split_once("<path ") else {
+        return svg.to_string();
+    };
+    let Some((attributes, _)) = path.split_once('>') else {
+        return svg.to_string();
+    };
+    if attributes.starts_with("fill=") || attributes.contains(" fill=") {
+        return svg.to_string();
+    }
+    let insert_at = marker_idx + before_path.len() + "<path ".len();
     let mut out = String::with_capacity(svg.len() + accent.len() + 10);
     out.push_str(&svg[..insert_at]);
     out.push_str(&format!("fill=\"{accent}\" "));
@@ -375,19 +441,25 @@ fn render_mermaid_svg_fixed<'a>(
     mermaid_palette: MermaidPalette,
 ) -> Option<(String, &'a str)> {
     let diagram_type = diagram_type(input);
-    let (profile, canvas_text_color) =
-        host_theme_profile(mermaid_style, is_dark, mermaid_palette, diagram_type);
-    let svg = HeadlessRenderer::new()
-        .with_host_theme(&profile)
-        .render_svg_sync(input)
-        .ok()??;
+    let colors = theme_colors(mermaid_palette, is_dark);
     let accent = style_to_css_hex(mermaid_style);
+    let (svg, _) = Renderer::builder()
+        .with_site_config(mermaid_site_config(diagram_type))
+        .with_native_theme(mermaid_theme(&colors, &accent, is_dark)?)
+        .with_background(Color::rgba(0, 0, 0, 0))
+        .with_svg_pipeline(SvgPipeline::resvg_safe())
+        .build()
+        .ok()?
+        .render_svg(input)
+        .inspect_err(|error| tracing::debug!(%error, "Failed to render Mermaid SVG"))
+        .ok()?
+        .into_parts();
     let svg = fix_hardcoded_strokes(&svg, &accent);
     let svg = fix_negative_stroke_widths(&svg);
     let svg = fix_unstyled_arrowhead_marker(&svg, &accent);
     let svg = fix_line_wrapper_stroke(&svg, &accent);
     let svg = fix_journey_line_stroke(&svg, &accent, diagram_type);
-    let svg = fix_journey_title_and_legend_fill(&svg, &canvas_text_color, diagram_type);
+    let svg = fix_journey_title_and_legend_fill(&svg, colors.text, diagram_type);
     let svg = fix_class_diagram_font_sizes(&svg, diagram_type);
     Some((svg, diagram_type))
 }
@@ -405,7 +477,11 @@ pub(crate) fn render_mermaid_png(
 ) -> Option<MermaidImage> {
     let (svg, diagram_type) =
         render_mermaid_svg_fixed(input, mermaid_style, is_dark, mermaid_palette)?;
-    let png = render_svg_to_png_scaled(svg.as_bytes(), raster_scale_for(diagram_type)).ok()?;
+    let png = render_svg_to_png_scaled(svg.as_bytes(), raster_scale_for(diagram_type))
+        .inspect_err(
+            |error| tracing::debug!(%error, diagram_type, "Failed to rasterize Mermaid SVG"),
+        )
+        .ok()?;
     let (px_w, px_h) = png_dimensions(&png);
     let (width_columns, height_rows) = match terminal_size.cell {
         Some(cell) => (
@@ -425,10 +501,13 @@ pub(crate) fn render_mermaid_png(
 ///
 /// Returns `None` if the diagram can't be parsed/laid out.
 pub(crate) fn render_mermaid_text(input: &str) -> Option<String> {
-    HeadlessAsciiRenderer::new()
+    let rendered = Renderer::builder()
         .with_ascii_options(AsciiRenderOptions::unicode())
-        .render_ascii_sync(input)
+        .build()
         .ok()?
+        .render_ascii(input)
+        .ok()?;
+    Some(rendered.text)
 }
 
 #[cfg(test)]
@@ -474,6 +553,47 @@ mod tests {
             MermaidPalette::Generic,
         )
         .is_none());
+    }
+
+    #[test]
+    fn pie_chart_uses_the_selected_palette() {
+        for (palette, is_dark) in [
+            (MermaidPalette::Generic, false),
+            (MermaidPalette::Generic, true),
+            (MermaidPalette::OneDark, true),
+            (MermaidPalette::GruvboxDark, true),
+            (MermaidPalette::GruvboxLight, false),
+            (MermaidPalette::AyuDark, true),
+            (MermaidPalette::AyuLight, false),
+        ] {
+            let (svg, _) = render_mermaid_svg_fixed(
+                "pie\n\"Apples\" : 6\n\"Pears\" : 3",
+                &yellow(),
+                is_dark,
+                palette,
+            )
+            .expect("diagram should render with every palette");
+            assert!(svg
+                .to_ascii_lowercase()
+                .contains(theme_colors(palette, is_dark).series[0]));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "svg")]
+    fn bundled_mermaid_diagrams_rasterize() {
+        let sample = include_str!("../../../sample/mermaid.md");
+        for block in sample.split("```mermaid\n").skip(1) {
+            let (input, _) = block.split_once("\n```").unwrap();
+            let (svg, diagram_type) =
+                render_mermaid_svg_fixed(input, &yellow(), true, MermaidPalette::Generic)
+                    .unwrap_or_else(|| panic!("{} should render as SVG", diagram_type(input)));
+            if let Err(error) =
+                render_svg_to_png_scaled(svg.as_bytes(), raster_scale_for(diagram_type))
+            {
+                panic!("{diagram_type} should render as PNG: {error}");
+            }
+        }
     }
 
     #[test]
@@ -542,25 +662,6 @@ mod tests {
             "#merman .mouth{stroke:#666;}#merman line{stroke:#cccc00;}"
         );
         assert_eq!(fix_journey_line_stroke(svg, "#cccc00", "timeline"), svg);
-    }
-
-    #[test]
-    fn extend_series_palette_cycles_to_minimum_length() {
-        let mut profile = HostThemeProfile::editor_dark();
-        let original = profile.series_palette.clone();
-        extend_series_palette(&mut profile);
-        assert_eq!(profile.series_palette.len(), SERIES_PALETTE_MIN_LEN);
-        assert_eq!(&profile.series_palette[..original.len()], &original[..]);
-        // Cycles back to the start once the original colors are exhausted.
-        assert_eq!(profile.series_palette[original.len()], original[0]);
-    }
-
-    #[test]
-    fn extend_series_palette_leaves_empty_palette_alone() {
-        let mut profile = HostThemeProfile::editor_dark();
-        profile.series_palette.clear();
-        extend_series_palette(&mut profile);
-        assert!(profile.series_palette.is_empty());
     }
 
     #[test]
