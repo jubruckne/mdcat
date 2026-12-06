@@ -4417,9 +4417,9 @@ dependencies = [
 
 [[package]]
 name = "tui-chart"
-version = "0.6.6"
+version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eb044159cfdbdb8806d48e4bbc0a7ac3c390e0ab4deb68d958d4852563a0ab0"
+checksum = "8c0492e6214bce7ccddf23672b932fda1059d46147634bf5bf1a8ffdd0c72e9e"
 dependencies = [
  "ratatui",
  "unicode-width",
