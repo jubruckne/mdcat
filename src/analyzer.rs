@@ -1699,7 +1699,11 @@ pub fn run(
                                 | KeyCode::PageUp
                                 | KeyCode::PageDown
                                 | KeyCode::Char('j' | 'k' | 'f' | 'r' | 'd' | 'q' | 'a' | ' ')
-                        ) =>
+                        ) || matches!(key.code, KeyCode::Char('c' | 'e' | 'n' | 'p'))
+                            && document
+                                .directory_view
+                                .as_ref()
+                                .is_some_and(|view| view.has_focused_directory_diff())) =>
                 {
                     match document.directory_view.as_mut().unwrap().key(key.code) {
                         Ok(crate::directory_view::Action::Open(path)) => {

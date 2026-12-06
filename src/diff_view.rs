@@ -35,6 +35,7 @@ struct Layout {
 }
 pub struct DiffView {
     comparison_label: Option<String>,
+    heading: Option<String>,
     show_fold_markers: bool,
     metadata: Vec<String>,
     files: Vec<File>,
@@ -153,10 +154,21 @@ pub fn after_style(dark: bool) -> Style {
         })
 }
 
+pub(crate) fn path_style(dark: bool) -> Style {
+    Style::default()
+        .fg(if dark {
+            Color::Rgb(145, 172, 238)
+        } else {
+            Color::Rgb(44, 80, 155)
+        })
+        .add_modifier(Modifier::BOLD)
+}
+
 impl DiffView {
     pub fn parse(source: &str) -> Self {
         let mut view = Self {
             comparison_label: None,
+            heading: None,
             show_fold_markers: true,
             metadata: Vec::new(),
             files: Vec::new(),
@@ -399,6 +411,10 @@ impl DiffView {
         self.comparison_label = Some(label.to_owned());
     }
 
+    pub(crate) fn set_heading(&mut self, heading: String) {
+        self.heading = Some(heading);
+    }
+
     pub fn set_fold_markers_visible(&mut self, visible: bool) {
         self.show_fold_markers = visible;
     }
@@ -424,6 +440,9 @@ impl DiffView {
             layout.files.push(file);
             lines.len() - 1
         };
+        if let Some(heading) = &self.heading {
+            push(Line::styled(fit(heading, width), path_style(dark)), None);
+        }
         for line in &self.metadata {
             for text in wrap(line, width) {
                 push(Line::raw(text), None);
@@ -483,14 +502,11 @@ impl DiffView {
                 .as_ref()
                 .map_or(name_width, |(start, _)| start.saturating_sub(1));
             let caption = fit(&format!("{marker}{name}"), caption_width);
-            let style = Style::default()
-                .fg(Color::Rgb(145, 172, 238))
-                .add_modifier(Modifier::BOLD)
-                .add_modifier(if self.selected_file == Some(index) {
-                    Modifier::UNDERLINED
-                } else {
-                    Modifier::empty()
-                });
+            let style = path_style(dark).add_modifier(if self.selected_file == Some(index) {
+                Modifier::UNDERLINED
+            } else {
+                Modifier::empty()
+            });
             let header = if name_width >= 3 {
                 let mut header_spans = vec![Span::styled(caption, style)];
                 if let Some((start, label)) = label {

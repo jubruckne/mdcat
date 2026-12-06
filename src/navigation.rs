@@ -498,28 +498,37 @@ impl Document {
     }
 
     pub fn open_directory_diff(&self) -> Result<Self> {
-        let patch = self
+        let view = self
             .directory_view
             .as_ref()
-            .context("No directory comparison")?
-            .patch();
-        let mut next = Self::load_directory(self.path.clone())?;
-        next.directory_view = None;
-        next.is_directory = false;
-        next.title = Some("Directory comparison".into());
+            .context("No directory comparison")?;
+        let heading = view.selected_directory_label();
+        let title = heading.as_ref().map_or_else(
+            || "Directory comparison".to_owned(),
+            |path| format!("Directory comparison · {path}"),
+        );
+        let mut next = Self::from_source(
+            self.path.join("directory comparison.diff"),
+            view.patch().to_owned(),
+            Default::default(),
+        )?;
+        next.title = Some(title);
         next.path = self
             .commits
             .root
             .as_ref()
             .unwrap_or(&self.path)
             .join(".git/directory comparison");
-        next.source = patch.to_owned();
-        next.input = next.source.clone();
-        let mut diff = crate::diff_view::DiffView::parse(patch);
+        let diff = next
+            .diff
+            .as_mut()
+            .context("No changed files in comparison")?;
         diff.set_comparison_label("HEAD → working tree");
-        diff.fold_all(false);
-        next.diff = Some(diff);
-        next.language = Some("diff".into());
+        if let Some(heading) = heading {
+            diff.set_heading(heading);
+        } else {
+            diff.fold_all(false);
+        }
         Ok(next)
     }
 
