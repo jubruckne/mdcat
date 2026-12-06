@@ -95,6 +95,13 @@ of Mermaid's own default colours.
 For diagram rendering mdcat uses https://github.com/Latias94/merman[merman], a headless Rust implementation of
 Mermaid.
 
+=== Graphviz DOT support
+
+Open a standalone diagram with `mdcat graph.dot`. Both `.dot` and `.gv` files are supported.
+Browse mode also opens local links to these files and uses the same fit and zoom controls as for images.
+Direct output uses the terminal's image protocol when available and prints the DOT source otherwise.
+The bundled https://docs.rs/oxidot/latest/oxidot/[oxidot] library uses the `dot` layout and displays the first graph in each file.
+
 === SVG support
 
 In iTerm2, kitty, WezTerm, and Ghostty mdcat renders SVG images into pixel graphics using the https://github.com/RazrFalcon/resvg[resvg] library.

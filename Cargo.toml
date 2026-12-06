@@ -24,6 +24,7 @@ ignore = "0.4.31"
 image = "0.25.1"
 mime = { workspace = true}
 notify = "8.2.0"
+oxidot = "0.1.0"
 percent-encoding = "2.3"
 pulldown-cmark = { workspace = true, features = ['simd'] }
 pulldown-cmark-mdcat = { workspace = true, default-features = true, features = ["ratatui"] }

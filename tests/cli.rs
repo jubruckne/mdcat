@@ -302,6 +302,50 @@ mod cli {
     }
 
     #[test]
+    fn dot_file_argument_renders_inline_and_preserves_source_in_plain_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dependency graph.DOT");
+        let source = "# dependency graph\ndigraph { build -> test [label=\"run tests\"] }\n";
+        std::fs::write(&path, source).unwrap();
+
+        let output = cargo_mdcat()
+            .args(["--ansi", "--image-protocol=kitty", "--no-pager"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.windows(3).any(|bytes| bytes == b"\x1b_G"));
+
+        let output = cargo_mdcat()
+            .args(["--no-colour", "--no-pager"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, source.as_bytes());
+    }
+
+    #[test]
+    fn malformed_gv_file_reports_the_dot_parse_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("broken.gv");
+        std::fs::write(&path, "digraph {\n  a -> ;\n}\n").unwrap();
+
+        let output = cargo_mdcat()
+            .args(["--ansi", "--image-protocol=kitty", "--no-pager"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("line 2, column"));
+    }
+
+    #[test]
     fn image_protocol_env_var_forces_iterm2_escape_sequence() {
         let mut child = cargo_mdcat()
             .args(["--ansi", "-"])

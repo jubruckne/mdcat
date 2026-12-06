@@ -8,12 +8,18 @@
 
 use std::io::Result;
 
+use crate::terminal::PixelSize;
 use crate::TerminalSize;
 
 /// Render an SVG image to a PNG pixel graphic, scaled up by `scale` (e.g. `2.0` renders at
 /// twice the SVG's native pixel size, uniformly enlarging every element).
 pub fn render_svg_to_png_scaled(svg: &[u8], scale: f32) -> Result<Vec<u8>> {
     implementation::render_svg_to_png(svg, scale)
+}
+
+/// Rasterize an SVG to PNG, scaling it to fit within the pixel bounds while preserving its aspect ratio.
+pub fn render_svg_to_png_within(svg: &[u8], bounds: PixelSize) -> Result<Vec<u8>> {
+    implementation::render_svg_to_png_within(svg, bounds)
 }
 
 /// Render an SVG image to a PNG pixel graphic, scaled to fill whatever cell area
@@ -143,6 +149,8 @@ mod implementation {
     use resvg::usvg::{self, Tree};
     use usvg::fontdb;
 
+    use crate::terminal::PixelSize;
+
     #[derive(Debug)]
     pub enum RenderSvgError {
         ParseError(usvg::Error),
@@ -201,9 +209,13 @@ mod implementation {
         Ok(usvg::Tree::from_data(svg, &options)?)
     }
 
-    fn render_svg_to_png_with_resvg(svg: &[u8], scale: f32) -> Result<Vec<u8>, RenderSvgError> {
+    fn render_svg_to_png_with_resvg(
+        svg: &[u8],
+        scale_for_size: impl FnOnce(IntSize) -> f32,
+    ) -> Result<Vec<u8>, RenderSvgError> {
         let tree = parse_svg(svg)?;
         let native_size = tree.size().to_int_size();
+        let scale = scale_for_size(native_size);
         let width = ((native_size.width() as f32) * scale).round().max(1.0) as u32;
         let height = ((native_size.height() as f32) * scale).round().max(1.0) as u32;
         let size = IntSize::from_wh(width, height).unwrap_or(native_size);
@@ -223,7 +235,15 @@ mod implementation {
     }
 
     pub fn render_svg_to_png(svg: &[u8], scale: f32) -> std::io::Result<Vec<u8>> {
-        render_svg_to_png_with_resvg(svg, scale).map_err(Into::into)
+        render_svg_to_png_with_resvg(svg, |_| scale).map_err(Into::into)
+    }
+
+    pub fn render_svg_to_png_within(svg: &[u8], bounds: PixelSize) -> std::io::Result<Vec<u8>> {
+        render_svg_to_png_with_resvg(svg, |size| {
+            (bounds.x.max(1) as f32 / size.width() as f32)
+                .min(bounds.y.max(1) as f32 / size.height() as f32)
+        })
+        .map_err(Into::into)
     }
 
     /// Return the native (unscaled) pixel size of an SVG image, or `None` if it fails to parse.
@@ -236,11 +256,18 @@ mod implementation {
 #[cfg(not(feature = "svg"))]
 mod implementation {
     use std::io::{Error, ErrorKind, Result};
+
+    use crate::terminal::PixelSize;
+
     pub fn render_svg_to_png(_svg: &[u8], _scale: f32) -> Result<Vec<u8>> {
         Err(Error::new(
             ErrorKind::Unsupported,
             "SVG rendering not enabled in this build",
         ))
+    }
+
+    pub fn render_svg_to_png_within(svg: &[u8], _bounds: PixelSize) -> Result<Vec<u8>> {
+        render_svg_to_png(svg, 1.0)
     }
 
     /// SVG support is compiled out, so the native size can never be determined.

@@ -157,6 +157,11 @@ Click the image to expand it to the full inner width; click again to return to t
 Tall expanded images scroll vertically. Browse mode uses terminal graphics when available and
 colored character cells as a fallback. In normal mode,
 image files use the terminal's configured image protocol and fit within half of its width and height.
+Open a standalone Graphviz DOT diagram with `mdcat /tmp/graph.dot`. Both `.dot` and `.gv`
+files work directly and from local links. The diagram uses the image viewer's fit and zoom controls.
+Direct output uses the configured terminal image protocol when available and prints the DOT source
+otherwise. The bundled [oxidot](https://docs.rs/oxidot/latest/oxidot/) library uses the `dot` layout
+and displays the first graph in each file.
 Attach `:172` (or `#L172`) to a path to jump to source line 172; this works with
 clicks and the link picker. Line links to Markdown files show their literal source.
 The initial browse argument also accepts `:line`, for example

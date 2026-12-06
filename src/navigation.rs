@@ -129,7 +129,12 @@ impl Document {
             split_line_reference(reference)
                 .map_or((reference, None), |(path, line)| (path, Some(line)))
         };
-        let mut document = Self::load(resolve(filename), options)?;
+        let path = resolve(filename);
+        let mut document = if line.is_some() {
+            Self::load_file(path, options)?
+        } else {
+            Self::load(path, options)?
+        };
         if line.is_some() {
             if document.is_directory || document.image.is_some() {
                 bail!("Source line references require a text file");
@@ -140,6 +145,23 @@ impl Document {
     }
 
     pub fn load(path: PathBuf, options: mdcat::RenderOptions) -> Result<Self> {
+        let mut document = Self::load_file(path, options)?;
+        if !document.is_directory && mdcat::graphviz::is_dot_path(&document.path) {
+            use pulldown_cmark_mdcat::terminal::PixelSize;
+
+            let bounds = PixelSize { x: 2048, y: 2048 };
+            let png = mdcat::graphviz::render_png(&document.source, bounds)
+                .with_context(|| format!("Failed to render {}", document.path.display()))?;
+            document.image = Some(image::load_from_memory_with_format(
+                &png,
+                image::ImageFormat::Png,
+            )?);
+        }
+        Ok(document)
+    }
+
+    /// Load the underlying file for source-line links and Git views.
+    pub(crate) fn load_file(path: PathBuf, options: mdcat::RenderOptions) -> Result<Self> {
         // Resolve relative links from the displayed path, including symlink paths.
         let path = std::env::current_dir()?.join(path);
         let metadata = std::fs::metadata(&path)
@@ -282,6 +304,7 @@ impl Document {
                 match extension.as_str() {
                     "h" | "hpp" | "hh" | "hxx" | "cc" | "cxx" | "metal" => "cpp",
                     "py" => "python",
+                    "gv" => "dot",
                     "txt" | "log" => "",
                     other => other,
                 }
@@ -488,7 +511,7 @@ impl Document {
             .as_ref()
             .context("No Git repository for this file")?;
         let view = crate::history_view::HistoryView::load(root, &self.path)?;
-        let mut next = Self::load(self.path.clone(), Default::default())?;
+        let mut next = Self::load_file(self.path.clone(), Default::default())?;
         next.title = Some(format!(
             "History: {}",
             self.path.file_name().unwrap_or_default().to_string_lossy()
@@ -501,7 +524,7 @@ impl Document {
 
     pub fn open_history_diff(&self) -> Result<Self> {
         let view = self.file_history.as_ref().context("No history view")?;
-        let mut next = Self::load(self.path.clone(), Default::default())?;
+        let mut next = Self::load_file(self.path.clone(), Default::default())?;
         next.title = Some("History diff".into());
         // This is a generated comparison, not the working file's contents.
         // Match commit views so source-only actions cannot blame the patch text.
@@ -624,7 +647,7 @@ impl Document {
         } else {
             changed
         };
-        let mut next = Self::load(before.clone(), Default::default())?;
+        let mut next = Self::load_file(before.clone(), Default::default())?;
         let label = format!("{} → {}", before.display(), after.display());
         next.title = Some(format!("Diff: {label}"));
         next.source = source.clone();
@@ -1003,6 +1026,32 @@ mod tests {
             error.to_string(),
             format!("No such file or directory: {reference}")
         );
+    }
+
+    #[test]
+    fn viewer_opens_graphviz_diagram_and_its_source_at_a_line_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build.gv");
+        let source = r#"digraph {
+  subgraph cluster_build {
+    build [shape=box, style=filled, fillcolor=red, label=<<B>Build</B>>]
+  }
+  build -> test
+}
+"#;
+        std::fs::write(&path, source).unwrap();
+        let (document, line) =
+            Document::load_argument(path.to_str().unwrap(), Default::default()).unwrap();
+        assert!(line.is_none());
+        let image = document.image.unwrap().into_rgb8();
+        assert!(image.pixels().any(|pixel| pixel.0 == [255, 0, 0]));
+
+        let (document, line) =
+            Document::load_argument(&format!("{}:2", path.display()), Default::default()).unwrap();
+        assert_eq!(line, Some(2));
+        assert!(document.image.is_none());
+        assert_eq!(document.language.as_deref(), Some("dot"));
+        assert_eq!(document.input, source);
     }
 
     #[test]

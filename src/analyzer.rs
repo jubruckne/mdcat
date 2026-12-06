@@ -2355,6 +2355,14 @@ pub fn run(
                             crate::navigation::Document::load_pasted_argument(&target, options)?;
                         return Ok((next, line.map(|line| format!("L{line}"))));
                     }
+                    let anchor = url::Url::parse(&target)?
+                        .fragment()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let source_link = anchor
+                        .as_deref()
+                        .and_then(crate::navigation::source_line)
+                        .is_some();
                     let mut next = if let Some(index) = target.strip_prefix("mdcat-tensor:") {
                         document.open_tensor(index.parse()?, options)?
                     } else if target == "mdcat-directory-diff:" {
@@ -2367,7 +2375,12 @@ pub fn run(
                         document.open_commit(&target)?
                     } else {
                         let path = document.destination(&target)?;
-                        crate::navigation::Document::load(path, options)
+                        let load = if source_link {
+                            crate::navigation::Document::load_file
+                        } else {
+                            crate::navigation::Document::load
+                        };
+                        load(path, options)
                             .with_context(|| format!("Could not open link {target}"))?
                     };
                     if open_directory_all {
@@ -2375,15 +2388,7 @@ pub fn run(
                             view.show_all()?;
                         }
                     }
-                    let anchor = url::Url::parse(&target)?
-                        .fragment()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    if anchor
-                        .as_deref()
-                        .and_then(crate::navigation::source_line)
-                        .is_some()
-                    {
+                    if source_link {
                         next.show_source(options);
                     }
                     Ok((next, anchor))

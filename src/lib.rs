@@ -13,17 +13,19 @@
 #![deny(unsafe_code)]
 
 pub mod gguf_view;
+pub mod graphviz;
 
 use std::fs::File;
 use std::io::stdin;
 use std::io::{self, prelude::*, BufWriter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use pulldown_cmark::Parser;
 use pulldown_cmark_mdcat::resources::{
-    DispatchingResourceHandler, FileResourceHandler, ResourceUrlHandler,
+    DispatchingResourceHandler, FileResourceHandler, MimeData, ResourceUrlHandler,
 };
+use pulldown_cmark_mdcat::terminal::PixelSize;
 use pulldown_cmark_mdcat::{
     expand_tabs, markdown_options, substitute_emoji, Environment, Settings,
 };
@@ -52,7 +54,7 @@ pub mod toc;
 pub static DEFAULT_RESOURCE_READ_LIMIT: u64 = 104_857_600;
 
 /// Whether a path has a supported raster-image filename extension.
-pub fn is_image_path(path: &std::path::Path) -> bool {
+pub fn is_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -64,27 +66,32 @@ pub fn is_image_path(path: &std::path::Path) -> bool {
         })
 }
 
-struct DirectImageHandler<'a> {
-    inner: &'a dyn ResourceUrlHandler,
-    max_width: u32,
-    max_height: u32,
+enum DirectImageHandler<'a> {
+    Raster {
+        inner: &'a dyn ResourceUrlHandler,
+        bounds: PixelSize,
+    },
+    Png(Vec<u8>),
 }
 
 impl ResourceUrlHandler for DirectImageHandler<'_> {
-    fn read_resource(
-        &self,
-        url: &url::Url,
-    ) -> io::Result<pulldown_cmark_mdcat::resources::MimeData> {
-        let data = self.inner.read_resource(url)?;
-        let image = image::load_from_memory(&data.data).map_err(io::Error::other)?;
-        let resized = fit_direct_image(image, self.max_width, self.max_height);
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        resized
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .map_err(io::Error::other)?;
-        Ok(pulldown_cmark_mdcat::resources::MimeData {
+    fn read_resource(&self, url: &url::Url) -> io::Result<MimeData> {
+        let data = match self {
+            Self::Raster { inner, bounds } => {
+                let data = inner.read_resource(url)?;
+                let image = image::load_from_memory(&data.data).map_err(io::Error::other)?;
+                let resized = fit_direct_image(image, bounds.x, bounds.y);
+                let mut bytes = std::io::Cursor::new(Vec::new());
+                resized
+                    .write_to(&mut bytes, image::ImageFormat::Png)
+                    .map_err(io::Error::other)?;
+                bytes.into_inner()
+            }
+            Self::Png(data) => data.clone(),
+        };
+        Ok(MimeData {
             mime_type: Some(mime::IMAGE_PNG),
-            data: bytes.into_inner(),
+            data,
         })
     }
 }
@@ -104,7 +111,6 @@ fn fit_direct_image(
 fn direct_image_size(
     terminal: pulldown_cmark_mdcat::TerminalSize,
 ) -> pulldown_cmark_mdcat::TerminalSize {
-    use pulldown_cmark_mdcat::terminal::PixelSize;
     let cell = terminal
         .cell
         .filter(|cell| cell.x > 0 && cell.y > 0)
@@ -201,8 +207,32 @@ pub fn process_file(
     output: &mut Output,
     render_options: RenderOptions,
 ) -> Result<()> {
-    if filename != "-" && is_image_path(std::path::Path::new(filename)) {
-        let path = std::fs::canonicalize(filename)?;
+    let ignore_broken_pipe = |error: io::Error| {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            event!(Level::TRACE, "Ignoring broken pipe");
+            Ok(())
+        } else {
+            event!(Level::ERROR, ?error, "Failed to process file: {:#}", error);
+            Err(error)
+        }
+    };
+
+    let path = Path::new(filename);
+    let dot_source = if graphviz::is_dot_path(path) {
+        let source = std::fs::read_to_string(path)?;
+        if settings.terminal_capabilities.image.is_none() {
+            let mut sink = BufWriter::new(output.writer());
+            sink.write_all(source.as_bytes())
+                .or_else(ignore_broken_pipe)?;
+            sink.flush().or_else(ignore_broken_pipe)?;
+            return Ok(());
+        }
+        Some(source)
+    } else {
+        None
+    };
+    if dot_source.is_some() || is_image_path(path) {
+        let path = path.canonicalize()?;
         let environment =
             Environment::for_local_directory(&path.parent().context("Missing image parent")?)?;
         let url =
@@ -231,10 +261,12 @@ pub fn process_file(
         let pixels = image_size
             .pixels
             .expect("direct image bounds have pixel dimensions");
-        let image_handler = DirectImageHandler {
-            inner: resource_handler,
-            max_width: pixels.x,
-            max_height: pixels.y,
+        let image_handler = match dot_source {
+            Some(source) => DirectImageHandler::Png(graphviz::render_png(&source, pixels)?),
+            None => DirectImageHandler::Raster {
+                inner: resource_handler,
+                bounds: pixels,
+            },
         };
         let image_settings = Settings {
             terminal_capabilities:
@@ -306,16 +338,6 @@ pub fn process_file(
         Box::new(parser)
     };
     let env = Environment::for_local_directory(&base_dir)?;
-
-    let ignore_broken_pipe = |error: io::Error| {
-        if error.kind() == io::ErrorKind::BrokenPipe {
-            event!(Level::TRACE, "Ignoring broken pipe");
-            Ok(())
-        } else {
-            event!(Level::ERROR, ?error, "Failed to process file: {:#}", error);
-            Err(error)
-        }
-    };
 
     let mut sink = BufWriter::new(output.writer());
     writeln!(sink).or_else(ignore_broken_pipe)?;

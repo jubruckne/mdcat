@@ -2047,6 +2047,7 @@ dependencies = [
  "mime",
  "nix 0.30.1",
  "notify",
+ "oxidot",
  "percent-encoding",
  "pulldown-cmark 0.13.4",
  "pulldown-cmark-mdcat",
@@ -2491,6 +2492,12 @@ checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser 0.25.1",
 ]
+
+[[package]]
+name = "oxidot"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3081dc5481ea2d2e939862160ebbac633244de69d81eb013a56f8cc3aba5dd4"
 
 [[package]]
 name = "palette"
