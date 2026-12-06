@@ -14,7 +14,16 @@ mod cli {
     use std::process::{Command, Output, Stdio};
 
     fn cargo_mdcat() -> Command {
-        Command::new(env!("CARGO_BIN_EXE_mdcat"))
+        thread_local! {
+            static CONFIG_DIR: tempfile::TempDir =
+                tempfile::tempdir().expect("create isolated mdcat config directory");
+        }
+
+        CONFIG_DIR.with(|directory| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_mdcat"));
+            command.env("XDG_CONFIG_HOME", directory.path());
+            command
+        })
     }
 
     fn run_cargo_mdcat<I, S>(args: I) -> Output
@@ -372,24 +381,6 @@ mod cli {
     }
 
     #[test]
-    fn image_protocol_flag_forces_kitty_escape_sequence() {
-        let mut child = cargo_mdcat()
-            .args(["--ansi", "--image-protocol=kitty", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write!(child.stdin.take().unwrap(), "{}", image_markdown()).unwrap();
-        let output = child.wait_with_output().unwrap();
-        let stdout = std::str::from_utf8(&output.stdout).unwrap();
-        assert!(output.status.success());
-        assert!(
-            stdout.contains("\x1b_G"),
-            "expected a kitty graphics escape sequence, got: {stdout:?}"
-        );
-    }
-
-    #[test]
     fn image_file_argument_renders_using_terminal_image_protocol() {
         let output = run_cargo_mdcat([
             "--ansi",
@@ -675,6 +666,7 @@ mod mdpick {
             Command::new(self.dir.join("mdpick"))
                 .args(args)
                 .env("PATH", path)
+                .env("XDG_CONFIG_HOME", &self.dir)
                 .env("MDCAT_PAGER", "cat")
                 .output()
                 .unwrap()

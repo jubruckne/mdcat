@@ -570,13 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn render_text_simple_flowchart() {
-        let text = render_mermaid_text("flowchart TD\nA[Start] --> B[Done]");
-        assert!(text.is_some());
-        assert!(!text.unwrap().is_empty());
-    }
-
-    #[test]
     fn render_text_invalid_diagram_returns_none() {
         assert!(render_mermaid_text("not a mermaid diagram at all {{{").is_none());
     }

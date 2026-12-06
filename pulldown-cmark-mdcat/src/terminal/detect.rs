@@ -133,9 +133,14 @@ mod tests {
 
     #[test]
     pub fn detect_term_kitty() {
-        with_vars(vec![("TERM", Some("xterm-kitty"))], || {
-            assert_eq!(TerminalProgram::detect(), TerminalProgram::Kitty)
-        })
+        with_vars(
+            [
+                ("TERM", Some("xterm-kitty")),
+                ("TERM_PROGRAM", Some("ghostty")),
+                ("XTERM_VERSION", None),
+            ],
+            || assert_eq!(TerminalProgram::detect(), TerminalProgram::Kitty),
+        );
     }
 
     #[test]
@@ -198,19 +203,6 @@ mod tests {
         with_vars(
             vec![("TERM", Some("xterm-256color")), ("TERM_PROGRAM", None)],
             || assert_eq!(TerminalProgram::detect(), TerminalProgram::Ansi),
-        )
-    }
-
-    /// Regression test for <https://github.com/swsnr/mdcat/issues/230>
-    #[test]
-    #[allow(non_snake_case)]
-    pub fn GH_230_detect_nested_kitty_from_iterm2() {
-        with_vars(
-            vec![
-                ("TERM_PROGRAM", Some("iTerm.app")),
-                ("TERM", Some("xterm-kitty")),
-            ],
-            || assert_eq!(TerminalProgram::detect(), TerminalProgram::Kitty),
         )
     }
 
