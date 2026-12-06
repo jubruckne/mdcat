@@ -894,10 +894,6 @@ pub fn run(
                 }
                 frame.render_widget(Paragraph::new(visible).block(block), area);
 
-                if let Some(rows) = &highlighted_changes {
-                    draw_file_changes(frame, table_body_area, table_body_scroll, rows, settings.theme.is_dark);
-                }
-
                 if hover_allowed {
                     if let Some(mouse) = mouse_position.filter(|&(_, row)| pinned_mouse_row(row).is_none()) {
                         crate::table_chart::highlight_hover(frame, table_body_area, table_body_scroll, &table_bounds, &table_rows, mouse, no_colour || crossterm::style::Colored::ansi_color_disabled(), settings.theme.is_dark);
@@ -907,6 +903,9 @@ pub fn run(
                 draw_source_line_highlight(frame, area, scroll, highlighted_row, no_colour || crossterm::style::Colored::ansi_color_disabled(), settings.theme.is_dark);
 
                 draw_scope_hint(frame, area, scroll, hovered_scope, no_colour);
+                if let Some(rows) = &highlighted_changes {
+                    draw_file_changes(frame, table_body_area, table_body_scroll, rows, settings.theme.is_dark);
+                }
 
                 if let (Some(view), Some(picker), Some(source)) =
                     (image_state.as_mut(), image_picker, document.image.as_ref())
@@ -4170,20 +4169,24 @@ fn draw_file_changes(
     rows: &[std::ops::Range<usize>],
     dark: bool,
 ) {
+    if area.width < 3 || area.height < 3 {
+        return;
+    }
+    let style = Style {
+        fg: crate::diff_view::after_style(dark).fg,
+        ..Style::default()
+    };
     let end = scroll + usize::from(area.height.saturating_sub(2));
     let first = rows.partition_point(|range| range.end <= scroll);
+    let buffer = frame.buffer_mut();
     for range in rows[first..].iter().take_while(|range| range.start < end) {
         let start = range.start.max(scroll);
         let stop = range.end.min(end);
-        frame.buffer_mut().set_style(
-            ratatui::layout::Rect::new(
-                area.x + 2,
-                area.y + 1 + (start - scroll) as u16,
-                area.width.saturating_sub(4),
-                (stop - start) as u16,
-            ),
-            crate::diff_view::after_style(dark),
-        );
+        for row in start..stop {
+            buffer[(area.x + 1, area.y + 1 + (row - scroll) as u16)]
+                .set_symbol("▌")
+                .set_style(style);
+        }
     }
 }
 
@@ -5588,6 +5591,42 @@ mod tests {
         assert_eq!(buffer[(1, 1)].symbol(), "│");
         assert_eq!(buffer[(1, 2)].symbol(), "│");
         assert_eq!(buffer[(1, 3)].symbol(), " ");
+    }
+
+    #[test]
+    fn file_changes_mark_only_the_visible_left_margin() {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+
+        let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        let area = Rect::new(2, 1, 16, 5);
+        let syntax = Style::default().fg(Color::Blue).bg(Color::Yellow);
+        for dark in [true, false] {
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new(Text::from(vec![Line::styled("code", syntax); 3]))
+                            .block(document_block("file", 1, 3, false, true)),
+                        area,
+                    );
+                    draw_file_changes(frame, area, 1, &[0..2, 3..5, 6..9], dark);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            for y in [2, 4] {
+                assert_eq!(buffer[(2, y)].symbol(), "│");
+                assert_eq!(buffer[(3, y)].symbol(), "▌");
+                assert_eq!(
+                    buffer[(3, y)].fg,
+                    crate::diff_view::after_style(dark).fg.unwrap()
+                );
+                assert_eq!(buffer[(3, y)].bg, Color::Reset);
+                assert_eq!(buffer[(4, y)].symbol(), "c");
+                assert_eq!(buffer[(4, y)].fg, Color::Blue);
+                assert_eq!(buffer[(4, y)].bg, Color::Yellow);
+            }
+            assert_eq!(buffer[(3, 3)].symbol(), " ");
+            assert_ne!(buffer[(3, 5)].symbol(), "▌");
+        }
     }
 
     #[test]
