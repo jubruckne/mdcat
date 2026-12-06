@@ -1136,6 +1136,9 @@ pub fn run(
                             Style::default().fg(Color::Rgb(180, 180, 180))
                         });
                     frame.render_stateful_widget(scrollbar, track, &mut state);
+                    if let Some(rows) = highlighted_changes.as_deref() {
+                        draw_scrollbar_changes(frame, track, content_height, rows, settings.theme.is_dark);
+                    }
                 }
                 if let Some(definition) = frozen_definition.as_deref() {
                     draw_frozen_scope(frame, area, definition, no_colour);
@@ -4190,6 +4193,33 @@ fn draw_file_changes(
     }
 }
 
+fn draw_scrollbar_changes(
+    frame: &mut ratatui::Frame<'_>,
+    track: ratatui::layout::Rect,
+    content_height: usize,
+    rows: &[std::ops::Range<usize>],
+    dark: bool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let style = Style {
+        fg: crate::diff_view::after_style(dark).fg,
+        ..Style::default()
+    };
+    let height = usize::from(track.height);
+    let buffer = frame.buffer_mut();
+    for (offset, y) in (track.y..track.bottom()).enumerate() {
+        // Each cell represents a range of rendered rows across the whole file.
+        let start = offset * content_height / height;
+        let end = (offset + 1) * content_height / height;
+        let first = rows.partition_point(|range| range.end <= start);
+        if rows.get(first).is_some_and(|range| range.start < end) {
+            buffer[(track.x, y)].set_style(style);
+        }
+    }
+}
+
 fn file_change_title(
     changes: &crate::file_changes::Changes,
     colour: bool,
@@ -5627,6 +5657,41 @@ mod tests {
             assert_eq!(buffer[(3, 3)].symbol(), " ");
             assert_ne!(buffer[(3, 5)].symbol(), "▌");
         }
+    }
+
+    #[test]
+    fn scrollbar_changes_mark_positions_across_the_file_and_keep_the_thumb() {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+
+        let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        let track = Rect::new(18, 1, 1, 5);
+        terminal
+            .draw(|frame| {
+                for y in track.y..track.bottom() {
+                    let symbol = if y == 3 { "┃" } else { "│" };
+                    frame.buffer_mut()[(track.x, y)]
+                        .set_symbol(symbol)
+                        .set_style(Style::default().fg(Color::Gray));
+                }
+                draw_scrollbar_changes(
+                    frame,
+                    track,
+                    100_001,
+                    &[0..1, 40_000..60_001, 100_000..100_001],
+                    true,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let green = crate::diff_view::after_style(true).fg.unwrap();
+        for y in [1, 4, 5] {
+            assert_eq!(buffer[(track.x, y)].symbol(), "│");
+            assert_eq!(buffer[(track.x, y)].fg, green);
+        }
+        assert_eq!(buffer[(track.x, 2)].fg, Color::Gray);
+        assert_eq!(buffer[(track.x, 3)].symbol(), "┃");
+        assert_eq!(buffer[(track.x, 3)].fg, green);
     }
 
     #[test]
