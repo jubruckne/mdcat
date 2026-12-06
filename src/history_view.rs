@@ -241,11 +241,11 @@ impl HistoryView {
         Ok(())
     }
 
-    fn move_by(&mut self, delta: isize) -> Result<()> {
-        self.cursor = self
-            .cursor
-            .saturating_add_signed(delta)
-            .min(self.visible.len().saturating_sub(1));
+    fn move_by(&mut self, steps: impl IntoIterator<Item = isize>) -> Result<()> {
+        let last = self.visible.len().saturating_sub(1);
+        for step in steps {
+            self.cursor = self.cursor.saturating_add_signed(step).min(last);
+        }
         self.refresh()
     }
     fn pin(&mut self) -> Result<()> {
@@ -310,8 +310,8 @@ impl HistoryView {
             KeyCode::Left => self.preview_focus = false,
             KeyCode::Right if self.wide.get() => self.preview_focus = true,
             KeyCode::Char(' ') if !self.preview_focus => self.pin()?,
-            KeyCode::Up | KeyCode::Char('k') if !self.preview_focus => self.move_by(-1)?,
-            KeyCode::Down | KeyCode::Char('j') if !self.preview_focus => self.move_by(1)?,
+            KeyCode::Up | KeyCode::Char('k') if !self.preview_focus => self.move_by([-1])?,
+            KeyCode::Down | KeyCode::Char('j') if !self.preview_focus => self.move_by([1])?,
             KeyCode::Up | KeyCode::Char('k') => {
                 self.preview_scroll = self
                     .preview_scroll
@@ -368,7 +368,7 @@ impl HistoryView {
                 .saturating_sub(1),
         )
     }
-    pub fn mouse(&mut self, mouse: MouseEvent, area: Rect) -> Result<()> {
+    pub fn mouse_in_preview(mouse: MouseEvent, area: Rect) -> Option<bool> {
         let width = usize::from(area.width.saturating_sub(4));
         let column = usize::from(mouse.column.saturating_sub(area.x + 2));
         if mouse.row <= area.y
@@ -376,9 +376,28 @@ impl HistoryView {
             || mouse.column < area.x + 2
             || column >= width
         {
-            return Ok(());
+            return None;
         }
-        self.preview_focus = column >= Self::list_width(width);
+        Some(column >= Self::list_width(width))
+    }
+
+    pub fn wheel(&mut self, preview: bool, steps: impl IntoIterator<Item = isize>) -> Result<()> {
+        self.preview_focus = preview;
+        if !preview {
+            return self.move_by(steps);
+        }
+        let max = self.preview_max.get();
+        for step in steps {
+            self.preview_scroll = self.preview_scroll.min(max).saturating_add_signed(step * 3);
+        }
+        Ok(())
+    }
+
+    pub fn mouse(&mut self, mouse: MouseEvent, area: Rect) -> Result<()> {
+        let Some(preview) = Self::mouse_in_preview(mouse, area) else {
+            return Ok(());
+        };
+        self.preview_focus = preview;
         match mouse.kind {
             MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right))
                 if !self.preview_focus =>
@@ -396,20 +415,8 @@ impl HistoryView {
                     }
                 }
             }
-            MouseEventKind::ScrollDown if !self.preview_focus => self.move_by(1)?,
-            MouseEventKind::ScrollUp if !self.preview_focus => self.move_by(-1)?,
-            MouseEventKind::ScrollDown => {
-                self.preview_scroll = self
-                    .preview_scroll
-                    .min(self.preview_max.get())
-                    .saturating_add(3)
-            }
-            MouseEventKind::ScrollUp => {
-                self.preview_scroll = self
-                    .preview_scroll
-                    .min(self.preview_max.get())
-                    .saturating_sub(3)
-            }
+            MouseEventKind::ScrollDown => self.wheel(preview, [1])?,
+            MouseEventKind::ScrollUp => self.wheel(preview, [-1])?,
             _ => (),
         }
         Ok(())

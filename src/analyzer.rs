@@ -62,39 +62,44 @@ fn is_interrupt_key(event: &Event) -> bool {
     )
 }
 
-fn image_scroll_step(kind: MouseEventKind) -> Option<isize> {
+fn wheel_step(kind: MouseEventKind) -> Option<isize> {
     match kind {
-        MouseEventKind::ScrollDown => Some(3),
-        MouseEventKind::ScrollUp => Some(-3),
-        MouseEventKind::Moved => Some(0),
+        MouseEventKind::ScrollDown => Some(1),
+        MouseEventKind::ScrollUp => Some(-1),
         _ => None,
     }
 }
 
-fn batch_image_scroll(
+fn batch_scroll(
     first: MouseEvent,
+    accepts: impl Fn(MouseEvent) -> bool,
+    mut next_ready: impl FnMut() -> std::io::Result<Option<Event>>,
+) -> std::io::Result<(Vec<MouseEvent>, Option<Event>)> {
+    let mut batch = vec![first];
+    // Bound a batch so continuous input cannot starve the display.
+    for _ in 1..256 {
+        match next_ready()? {
+            Some(Event::Mouse(mouse)) if accepts(mouse) => batch.push(mouse),
+            next => return Ok((batch, next)),
+        }
+    }
+    Ok((batch, None))
+}
+
+fn scroll_document(
     scroll: &mut usize,
     max_scroll: usize,
-    mouse_position: &mut Option<(u16, u16)>,
-    mut next_ready: impl FnMut() -> std::io::Result<Option<Event>>,
-) -> std::io::Result<Option<Event>> {
-    let mut event = Event::Mouse(first);
-    // Bound a batch so continuous input cannot starve the display.
-    for _ in 0..256 {
-        let Event::Mouse(mouse) = event else {
-            return Ok(Some(event));
-        };
-        let Some(step) = image_scroll_step(mouse.kind) else {
-            return Ok(Some(event));
-        };
-        *scroll = scroll.saturating_add_signed(step).min(max_scroll);
-        *mouse_position = Some((mouse.column, mouse.row));
-        let Some(next) = next_ready()? else {
-            return Ok(None);
-        };
-        event = next;
+    height: usize,
+    mut json: Option<&mut crate::json_view::JsonView>,
+    steps: impl IntoIterator<Item = isize>,
+) {
+    for step in steps {
+        *scroll = scroll.saturating_add_signed(step * 3).min(max_scroll);
+        if let Some(json) = json.as_deref_mut() {
+            let last = scroll.saturating_add(height.saturating_sub(1));
+            json.select_row(json.cursor.clamp(*scroll, last));
+        }
     }
-    Ok(Some(event))
 }
 
 fn apply_grep(
@@ -1299,6 +1304,76 @@ pub fn run(
                         pasted_path = true;
                     }
                 }
+                Event::Mouse(mouse)
+                    if (wheel_step(mouse.kind).is_some()
+                        || image_state.is_some() && mouse.kind == MouseEventKind::Moved)
+                        && (document.tensor.is_some()
+                            || link_picker.is_none()
+                                && !query.open
+                                && !response.visible
+                                && !code_hover.contains(mouse.column, mouse.row)) =>
+                {
+                    use crate::history_view::HistoryView;
+                    use std::time::{Duration, Instant};
+
+                    let tensor = document.tensor.is_some();
+                    let in_history = document.file_history.is_some();
+                    let history_pane = HistoryView::mouse_in_preview(mouse, area);
+                    let deadline = Instant::now() + Duration::from_millis(8);
+                    let (batch, next) = batch_scroll(
+                        mouse,
+                        |mouse| {
+                            (wheel_step(mouse.kind).is_some()
+                                || mouse.kind == MouseEventKind::Moved)
+                                && (tensor || !code_hover.contains(mouse.column, mouse.row))
+                                && (!in_history
+                                    || mouse.kind == MouseEventKind::Moved
+                                    || HistoryView::mouse_in_preview(mouse, area) == history_pane)
+                        },
+                        || {
+                            // Crossterm's Unix reader needs a positive timeout to drain
+                            // events that are already buffered.
+                            if Instant::now() < deadline && event::poll(Duration::from_millis(1))? {
+                                event::read().map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                    )?;
+                    pending_event = next;
+                    let last = batch.last().unwrap();
+                    mouse_position = Some((last.column, last.row));
+                    let steps = batch.iter().filter_map(|mouse| wheel_step(mouse.kind));
+                    if let Some(view) = document.tensor.as_mut() {
+                        view.wheel(steps);
+                        rendered_width = None;
+                    } else if let Some(view) = document.directory_view.as_mut() {
+                        for mouse in batch
+                            .into_iter()
+                            .filter(|mouse| wheel_step(mouse.kind).is_some())
+                        {
+                            if let Err(error) = view.mouse(mouse, area) {
+                                status = format!(" {error:#} ");
+                            }
+                        }
+                        rendered_width = None;
+                    } else if let Some(view) = document.file_history.as_mut() {
+                        if let Some(preview) = history_pane {
+                            if let Err(error) = view.wheel(preview, steps) {
+                                status = format!(" {error:#} ");
+                            }
+                            rendered_width = None;
+                        }
+                    } else {
+                        scroll_document(
+                            &mut scroll,
+                            max_scroll,
+                            height,
+                            document.json.as_mut(),
+                            steps,
+                        );
+                    }
+                }
                 Event::Key(key)
                     if key.kind != KeyEventKind::Release && document.tensor.is_some() =>
                 {
@@ -1316,18 +1391,14 @@ pub fn run(
                 }
                 Event::Mouse(mouse) if document.tensor.is_some() => {
                     let tensor = document.tensor.as_mut().unwrap();
-                    match mouse.kind {
-                        MouseEventKind::ScrollDown => tensor.wheel(true),
-                        MouseEventKind::ScrollUp => tensor.wheel(false),
-                        MouseEventKind::Down(MouseButton::Left)
-                            if mouse.column >= area.x + 2 && mouse.row > area.y =>
-                        {
-                            tensor.click(
-                                usize::from(mouse.column - area.x - 2),
-                                usize::from(mouse.row - area.y - 1),
-                            );
-                        }
-                        _ => (),
+                    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                        && mouse.column >= area.x + 2
+                        && mouse.row > area.y
+                    {
+                        tensor.click(
+                            usize::from(mouse.column - area.x - 2),
+                            usize::from(mouse.row - area.y - 1),
+                        );
                     }
                     rendered_width = None;
                 }
@@ -2223,28 +2294,6 @@ pub fn run(
                         rendered_width = None;
                     }
                 }
-                Event::Mouse(mouse)
-                    if image_state.is_some() && image_scroll_step(mouse.kind).is_some() =>
-                {
-                    use std::time::{Duration, Instant};
-
-                    let deadline = Instant::now() + Duration::from_millis(8);
-                    pending_event = batch_image_scroll(
-                        mouse,
-                        &mut scroll,
-                        max_scroll,
-                        &mut mouse_position,
-                        || {
-                            // Crossterm's Unix reader needs a positive timeout to drain
-                            // events that are already buffered.
-                            if Instant::now() < deadline && event::poll(Duration::from_millis(1))? {
-                                event::read().map(Some)
-                            } else {
-                                Ok(None)
-                            }
-                        },
-                    )?;
-                }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left)
                         if pinned_mouse_row(mouse.row).is_some()
@@ -2452,8 +2501,6 @@ pub fn run(
                         selection = crate::text_selection::Selection::default();
                     }
                     MouseEventKind::Up(MouseButton::Left) => dragging_scrollbar = false,
-                    MouseEventKind::ScrollDown => scroll = scroll.saturating_add(3),
-                    MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
                     _ => {}
                 },
                 _ => {}
@@ -5447,9 +5494,10 @@ fn resize_frame(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn image_wheel_batch_preserves_reversals_and_stops_at_clicks() {
+    fn wheel_batch_preserves_reversals_and_stops_at_clicks() {
         use super::{
-            batch_image_scroll, Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+            batch_scroll, scroll_document, wheel_step, Event, KeyModifiers, MouseButton,
+            MouseEvent, MouseEventKind,
         };
 
         let mouse = |kind, column| MouseEvent {
@@ -5466,18 +5514,26 @@ mod tests {
             Event::Mouse(mouse(MouseEventKind::ScrollUp, 6)),
         ]
         .into_iter();
-        let mut scroll = 9;
-        let mut position = None;
-        let pending = batch_image_scroll(
+        let (batch, pending) = batch_scroll(
             mouse(MouseEventKind::ScrollDown, 3),
-            &mut scroll,
-            10,
-            &mut position,
+            |mouse| wheel_step(mouse.kind).is_some() || mouse.kind == MouseEventKind::Moved,
             || Ok(queued.next()),
         )
         .unwrap();
+        let mut scroll = 9;
+        scroll_document(
+            &mut scroll,
+            10,
+            5,
+            None,
+            batch.iter().filter_map(|mouse| wheel_step(mouse.kind)),
+        );
         assert_eq!(scroll, 7);
-        assert_eq!(position, Some((5, 1)));
+        assert_eq!(batch[1].kind, MouseEventKind::Moved);
+        assert_eq!(
+            batch.last().map(|mouse| (mouse.column, mouse.row)),
+            Some((5, 1))
+        );
         assert_eq!(pending, Some(click));
         assert_eq!(queued.count(), 1);
     }

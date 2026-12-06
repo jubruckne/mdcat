@@ -328,12 +328,15 @@ impl TensorView {
         indices.reverse();
         format!("{indices:?}")
     }
-    fn reveal(&mut self) {
-        let (rows, _) = self.visible();
+    fn reveal_row(&mut self) {
+        let rows = self.height.saturating_sub(1).max(1) as u64;
         self.top = self
             .top
             .min(self.row)
-            .max(self.row.saturating_sub(rows as u64 - 1));
+            .max(self.row.saturating_sub(rows - 1));
+    }
+    fn reveal(&mut self) {
+        self.reveal_row();
         let approximate_columns = self
             .width
             .saturating_sub(self.gutter())
@@ -554,13 +557,15 @@ impl TensorView {
         self.update_hover(None);
     }
 
-    pub fn wheel(&mut self, down: bool) {
+    pub fn wheel(&mut self, steps: impl IntoIterator<Item = isize>) {
         let (rows, _, _) = self.dimensions();
-        self.row = if down {
-            self.row.saturating_add(3).min(rows - 1)
-        } else {
-            self.row.saturating_sub(3)
-        };
+        for step in steps {
+            self.row = self
+                .row
+                .saturating_add_signed((step * 3) as i64)
+                .min(rows - 1);
+            self.reveal_row();
+        }
         self.reveal();
     }
     fn histogram_style(dark: bool, plain: bool, series: usize) -> Style {
