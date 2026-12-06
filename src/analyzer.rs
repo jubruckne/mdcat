@@ -781,8 +781,10 @@ pub fn run(
 
                 draw_scope_hint(frame, area, scroll, hovered_scope, no_colour);
 
-                if let (Some(view), Some(picker)) = (image_state.as_mut(), image_picker.as_ref()) {
-                    view.draw(frame, picker, area, scroll);
+                if let (Some(view), Some(picker), Some(source)) =
+                    (image_state.as_mut(), image_picker.as_ref(), document.image.as_ref())
+                {
+                    view.draw(frame, source, picker, area, scroll);
                 }
 
                 let picker_target = link_picker.as_ref().and_then(LinkPicker::selected_target);
@@ -1936,6 +1938,22 @@ pub fn run(
                         }
                         go_back = true;
                     }
+                    KeyCode::Char('+' | '=' | '-')
+                        if matches!(
+                            document.image,
+                            Some(crate::image_view::ImageSource::Svg(_))
+                        ) && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if let Some(view) = image_state.as_mut() {
+                            view.zoom(key.code != KeyCode::Char('-'), &mut scroll);
+                        }
+                    }
+                    KeyCode::Left | KeyCode::Right
+                        if image_state.as_mut().zip(image_picker.as_ref()).is_some_and(
+                            |(view, picker)| view.pan(picker, key.code == KeyCode::Right),
+                        ) => {}
                     KeyCode::Backspace | KeyCode::Left => go_back = true,
                     KeyCode::Tab | KeyCode::BackTab => {
                         let targets = available_links(&document, options);
@@ -5404,7 +5422,9 @@ mod tests {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sample/rust-logo-128x128.png");
         let document = crate::navigation::Document::load(path, Default::default()).unwrap();
-        let image = document.image.expect("image document");
+        let Some(crate::image_view::ImageSource::Raster(image)) = document.image else {
+            panic!("expected raster image");
+        };
         assert_eq!((image.width(), image.height()), (128, 128));
         let picker = ratatui_image::picker::Picker::halfblocks();
         let mut protocol = picker.new_resize_protocol(image);

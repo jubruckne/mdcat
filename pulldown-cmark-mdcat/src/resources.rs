@@ -20,6 +20,8 @@ pub(crate) mod svg;
 pub(crate) use self::image::InlineImageProtocol;
 pub use file::FileResourceHandler;
 pub use svg::render_svg_to_png_within;
+#[cfg(all(feature = "svg", feature = "image-processing"))]
+pub use svg::SvgImage;
 
 /// Data of a resource with associated mime type.
 #[derive(Debug, Clone)]

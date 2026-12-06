@@ -20,7 +20,7 @@ pub struct Document {
     pub file_history: Option<crate::history_view::HistoryView>,
     pub tensor: Option<crate::tensor_view::TensorView>,
     pub original_view: Option<(Box<Document>, usize, Option<String>)>,
-    pub image: Option<image::DynamicImage>,
+    pub image: Option<crate::image_view::ImageSource>,
     pub is_directory: bool,
     pub directory_view: Option<crate::directory_view::DirectoryView>,
     pub directory_changes: std::collections::HashSet<PathBuf>,
@@ -147,15 +147,11 @@ impl Document {
     pub fn load(path: PathBuf, options: mdcat::RenderOptions) -> Result<Self> {
         let mut document = Self::load_file(path, options)?;
         if !document.is_directory && mdcat::graphviz::is_dot_path(&document.path) {
-            use pulldown_cmark_mdcat::terminal::PixelSize;
-
-            let bounds = PixelSize { x: 2048, y: 2048 };
-            let png = mdcat::graphviz::render_png(&document.source, bounds)
-                .with_context(|| format!("Failed to render {}", document.path.display()))?;
-            document.image = Some(image::load_from_memory_with_format(
-                &png,
-                image::ImageFormat::Png,
-            )?);
+            let svg = mdcat::graphviz::render_svg(&document.source)
+                .with_context(|| format!("Failed to lay out {}", document.path.display()))?;
+            let image = pulldown_cmark_mdcat::resources::SvgImage::from_data(svg.as_bytes())
+                .with_context(|| format!("Failed to load diagram {}", document.path.display()))?;
+            document.image = Some(crate::image_view::ImageSource::Svg(image));
         }
         Ok(document)
     }
@@ -210,7 +206,7 @@ impl Document {
                 language: None,
                 json: None,
                 diff: None,
-                image: Some(image),
+                image: Some(crate::image_view::ImageSource::Raster(image)),
                 is_directory: false,
                 directory_view: None,
                 directory_changes: Default::default(),
@@ -1043,7 +1039,22 @@ mod tests {
         let (document, line) =
             Document::load_argument(path.to_str().unwrap(), Default::default()).unwrap();
         assert!(line.is_none());
-        let image = document.image.unwrap().into_rgb8();
+        let Some(crate::image_view::ImageSource::Svg(svg)) = document.image else {
+            panic!("expected SVG diagram");
+        };
+        use pulldown_cmark_mdcat::terminal::PixelSize;
+        let (width, height) = svg.dimensions();
+        let image = svg
+            .render_region(
+                1.0,
+                PixelSize { x: 0, y: 0 },
+                PixelSize {
+                    x: width.ceil() as u32,
+                    y: height.ceil() as u32,
+                },
+            )
+            .unwrap()
+            .into_rgb8();
         assert!(image.pixels().any(|pixel| pixel.0 == [255, 0, 0]));
 
         let (document, line) =

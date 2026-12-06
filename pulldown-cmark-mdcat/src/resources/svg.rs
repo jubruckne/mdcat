@@ -11,6 +11,9 @@ use std::io::Result;
 use crate::terminal::PixelSize;
 use crate::TerminalSize;
 
+#[cfg(all(feature = "svg", feature = "image-processing"))]
+pub use implementation::SvgImage;
+
 /// Render an SVG image to a PNG pixel graphic, scaled up by `scale` (e.g. `2.0` renders at
 /// twice the SVG's native pixel size, uniformly enlarging every element).
 pub fn render_svg_to_png_scaled(svg: &[u8], scale: f32) -> Result<Vec<u8>> {
@@ -207,6 +210,47 @@ mod implementation {
             ..Default::default()
         };
         Ok(usvg::Tree::from_data(svg, &options)?)
+    }
+
+    /// An SVG parsed once for rendering at multiple scales and scroll positions.
+    #[cfg(feature = "image-processing")]
+    pub struct SvgImage(Tree);
+
+    #[cfg(feature = "image-processing")]
+    impl SvgImage {
+        /// Parse SVG data using the same font configuration as inline SVG images.
+        pub fn from_data(svg: &[u8]) -> std::io::Result<Self> {
+            Ok(Self(parse_svg(svg)?))
+        }
+
+        /// Return the intrinsic width and height in pixels.
+        pub fn dimensions(&self) -> (f32, f32) {
+            (self.0.size().width(), self.0.size().height())
+        }
+
+        /// Render a viewport in scaled image coordinates.
+        ///
+        /// Returns `None` if a pixmap of the requested size cannot be created.
+        pub fn render_region(
+            &self,
+            scale: f32,
+            origin: PixelSize,
+            size: PixelSize,
+        ) -> Option<image::DynamicImage> {
+            let mut pixmap = Pixmap::new(size.x, size.y)?;
+            let transform = Transform::from_scale(scale, scale)
+                .post_translate(-(origin.x as f32), -(origin.y as f32));
+            resvg::render(&self.0, transform, &mut pixmap.as_mut());
+            let rgba = pixmap
+                .pixels()
+                .iter()
+                .flat_map(|pixel| {
+                    let color = pixel.demultiply();
+                    [color.red(), color.green(), color.blue(), color.alpha()]
+                })
+                .collect();
+            image::RgbaImage::from_raw(size.x, size.y, rgba).map(image::DynamicImage::ImageRgba8)
+        }
     }
 
     fn render_svg_to_png_with_resvg(

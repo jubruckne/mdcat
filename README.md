@@ -158,7 +158,8 @@ Tall expanded images scroll vertically. Browse mode uses terminal graphics when 
 colored character cells as a fallback. In normal mode,
 image files use the terminal's configured image protocol and fit within half of its width and height.
 Open a standalone Graphviz DOT diagram with `mdcat /tmp/graph.dot`. Both `.dot` and `.gv`
-files work directly and from local links. The diagram uses the image viewer's fit and zoom controls.
+files work directly and from local links. Click the diagram to toggle fit-to-window and fit-to-width.
+Use `+` and `-` to zoom further and Left/Right to pan a zoomed diagram.
 Direct output uses the configured terminal image protocol when available and prints the DOT source
 otherwise. The bundled [oxidot](https://docs.rs/oxidot/latest/oxidot/) library uses the `dot` layout
 and displays the first graph in each file.
