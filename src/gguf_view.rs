@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use std::{fs::File, path::Path, sync::Arc};
 
 mod header;
+mod iq3_s;
 
 use header::Header;
 
@@ -207,6 +208,127 @@ mod tests {
         assert_eq!(data.quantized_field(0, 12).unwrap(), "9");
         for (index, expected) in [(0, 1.0), (8, -0.5), (16, 2.0), (32, 1.0 / 512.0), (63, 0.0)] {
             assert_eq!(data.number(index).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn opens_and_decodes_nonlinear_and_k_quantizations() {
+        // Expected values are from llama.cpp's GGUF reference decoder.
+        let cases: [(u32, &[_], &[_]); 4] = [
+            (
+                20,
+                &[
+                    (0, -17.5, 5.),
+                    (15, 26.5, 12.),
+                    (16, 12.5, 10.),
+                    (31, 44.5, 14.),
+                ],
+                &[14336.],
+            ),
+            (
+                13,
+                &[
+                    (0, 515.75, 19.),
+                    (32, -9., 28.),
+                    (64, 2.25, 3.),
+                    (127, 229.5, 27.),
+                    (128, 16.75, 3.),
+                    (159, 189.25, 26.),
+                    (224, 88.75, 18.),
+                    (255, 73.75, 15.),
+                ],
+                &[
+                    14336., 13312., 55., 0., 9., 18., 15., 40., 49., 10., 27., 36., 45., 54., 23.,
+                    44., 49., 5.,
+                ],
+            ),
+            (
+                14,
+                &[
+                    (0, -427.5, 51.),
+                    (15, -225., 42.),
+                    (16, 266., 51.),
+                    (63, -410., 42.),
+                    (64, 67.5, 17.),
+                    (96, -178.5, 35.),
+                    (127, 368., 16.),
+                    (128, 256.5, 51.),
+                    (191, -50., 42.),
+                    (255, 52., 36.),
+                ],
+                &[
+                    14336., -45., 28., 101., -82., -9., 64., -119., -46., 27., 100., -83., -10.,
+                    63., -120., -47., 26.,
+                ],
+            ),
+            (
+                21,
+                &[
+                    (0, -94.5, -7.),
+                    (4, 94.5, 7.),
+                    (7, 67.5, 5.),
+                    (31, 148.5, 11.),
+                    (32, -13.5, -3.),
+                    (56, 22.5, 5.),
+                    (127, 85.5, 9.),
+                    (128, -15.5, -1.),
+                    (255, 27.5, 11.),
+                ],
+                &[14336., 13., 4., 6., 9., 15., 13., 8., 2.],
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights.gguf");
+        for (kind, samples, metadata) in cases {
+            let (name, block_len, block_bytes) = tensor_format(kind).unwrap();
+            let mut payload: Vec<u8> = (0..block_bytes).map(|i| (i * 73 + 19) as u8).collect();
+            let scale = if kind == 14 { Q6_K_SCALE_OFFSET } else { 0 };
+            // FP16 0.5 for the block scale and 0.25 for Q5_K's offset scale.
+            payload[scale..scale + 2].copy_from_slice(&0x3800_u16.to_le_bytes());
+            if kind == 13 {
+                payload[2..4].copy_from_slice(&0x3400_u16.to_le_bytes());
+            }
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend(1u64.to_le_bytes());
+            bytes.extend(0u64.to_le_bytes());
+            string(&mut bytes, "weights");
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend((2 * block_len).to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(0u64.to_le_bytes());
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+            bytes.extend_from_slice(&payload);
+            bytes.extend_from_slice(&payload);
+            std::fs::write(&path, bytes).unwrap();
+
+            let data = TensorData::open(&path, 0).unwrap();
+            let layout = data.quantization().unwrap();
+            assert_eq!(data.kind, name);
+            assert_eq!(layout.block_len as u64, block_len);
+            assert_eq!(layout.metadata.len(), metadata.len());
+            for block in 0..2 {
+                for (field, &value) in metadata.iter().enumerate() {
+                    assert_eq!(
+                        data.quantized_number(block, field).unwrap(),
+                        value,
+                        "{name} field {field}"
+                    );
+                }
+                for &(index, value, code) in samples {
+                    let field = metadata.len() + index as usize;
+                    assert_eq!(
+                        data.quantized_number(block, field).unwrap(),
+                        code,
+                        "{name} code {index}"
+                    );
+                    assert_eq!(
+                        data.number(block * block_len + index).unwrap(),
+                        value,
+                        "{name} value {index}"
+                    );
+                }
+            }
         }
     }
 
@@ -429,7 +551,7 @@ impl TensorData {
         let (kind, block, bytes) = tensor_format(tensor.kind)
             .with_context(|| format!("Unknown GGUF tensor type: {}", tensor.kind))?;
         anyhow::ensure!(
-            matches!(tensor.kind, 0..=3 | 6..=9 | 23..=28 | 30 | 39 | 40),
+            matches!(tensor.kind, 0..=3 | 6..=9 | 13 | 14 | 20 | 21 | 23..=28 | 30 | 39 | 40),
             "Value exploration is not yet supported for {kind}"
         );
         let size = tensor_size(block, bytes, &tensor.shape)?;
@@ -509,11 +631,7 @@ impl TensorData {
                     6 => 6,
                     _ => 8,
                 };
-                let nibble = if j < 16 {
-                    b[packed + j] & 15
-                } else {
-                    b[packed + j - 16] >> 4
-                };
+                let nibble = split_nibble_code(&b[packed..], j);
                 let q = if self.type_id == 6 || self.type_id == 7 {
                     let high = u32_at(packed - 4);
                     nibble | (((high >> j) & 1) as u8) << 4
@@ -532,22 +650,26 @@ impl TensorData {
                 };
                 half_at(0) * (q as i32 - bias) as f32 + minimum
             }
+            13 => {
+                let (scale, offset) = q5_k_scale_offset(b, j / 32);
+                (half_at(0) * f32::from(scale)) * f32::from(q5_k_code(b, j))
+                    - half_at(2) * f32::from(offset)
+            }
+            14 => {
+                let scale = q6_k_subscale(b, j / 16);
+                let code = i16::from(q6_k_code(b, j)) - 32;
+                (half_at(Q6_K_SCALE_OFFSET) * f32::from(scale)) * f32::from(code)
+            }
+            20 => half_at(0) * IQ4_NL_VALUES[usize::from(split_nibble_code(&b[2..], j))],
+            21 => {
+                let scale = 1 + 2 * iq3_s::subscale(b, j / 32);
+                (half_at(0) * f32::from(scale)) * f32::from(iq3_s::code(b, j))
+            }
             23 => {
-                // GGML dequantize_row_iq4_xs: eight 32-value nonlinear groups.
-                // https://github.com/ggml-org/ggml/blob/master/src/ggml-quants.c
-                let values = [
-                    -127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69.,
-                    89., 113.,
-                ];
                 let group = j / 32;
                 let scale = iq4_xs_subscale(b, u16_at(2), group) as i32 - 32;
-                let packed = b[8 + group * 16 + j % 16];
-                let code = if j % 32 < 16 {
-                    packed & 15
-                } else {
-                    packed >> 4
-                };
-                (half_at(0) * scale as f32) * values[code as usize]
+                let code = split_nibble_code(&b[8 + group * 16..], j % 32);
+                (half_at(0) * scale as f32) * IQ4_NL_VALUES[usize::from(code)]
             }
             39 => {
                 // GGML's E2M1 table is doubled; the E8M0 scale is halved.
@@ -557,11 +679,7 @@ impl TensorData {
                 } else {
                     (e - 1) << 23
                 });
-                let q = if j < 16 {
-                    b[1 + j] & 15
-                } else {
-                    b[1 + j - 16] >> 4
-                };
+                let q = split_nibble_code(&b[1..], j);
                 E2M1_DOUBLED[q as usize] * scale
             }
             40 => {
@@ -587,11 +705,50 @@ impl TensorData {
     /// Return the encoded block layout, or `None` for directly stored scalars.
     pub fn quantization(&self) -> Option<Quantization> {
         let metadata: &'static [&'static str] = match self.type_id {
-            2 | 6 | 8 | 39 => &["Scale"],
+            2 | 6 | 8 | 20 | 39 => &["Scale"],
             3 | 7 => &["Scale", "Min"],
             9 => &["Scale", "Sum"],
+            13 => &[
+                "Scale",
+                "Min",
+                "Subscale0",
+                "Subscale1",
+                "Subscale2",
+                "Subscale3",
+                "Subscale4",
+                "Subscale5",
+                "Subscale6",
+                "Subscale7",
+                "Suboffset0",
+                "Suboffset1",
+                "Suboffset2",
+                "Suboffset3",
+                "Suboffset4",
+                "Suboffset5",
+                "Suboffset6",
+                "Suboffset7",
+            ],
+            14 => &[
+                "Scale",
+                "Subscale0",
+                "Subscale1",
+                "Subscale2",
+                "Subscale3",
+                "Subscale4",
+                "Subscale5",
+                "Subscale6",
+                "Subscale7",
+                "Subscale8",
+                "Subscale9",
+                "Subscale10",
+                "Subscale11",
+                "Subscale12",
+                "Subscale13",
+                "Subscale14",
+                "Subscale15",
+            ],
             40 => &["Scale0", "Scale1", "Scale2", "Scale3"],
-            23 => &[
+            21 | 23 => &[
                 "Scale",
                 "Subscale0",
                 "Subscale1",
@@ -610,14 +767,15 @@ impl TensorData {
         })
     }
 
-    /// Read stored block metadata or an unmodified integer code as text.
+    /// Read stored block metadata or an integer quantization code as text.
     /// FP16 metadata is shown as its unsigned 16-bit storage word; MXFP4 scales
     /// and NVFP4 scales are shown as their unsigned E8M0 and E4M3 bytes.
     pub fn quantized_field(&self, block: u64, field: usize) -> Result<String> {
         Ok(format!("{:.0}", self.quantized_number(block, field)?))
     }
 
-    /// Read an integer storage word, exponent byte, or raw quantization code.
+    /// Read an integer storage word, exponent byte, or quantization code.
+    /// IQ3_S codes are signed unit values from the packed grid and sign bits.
     pub fn quantized_number(&self, block: u64, field: usize) -> Result<f64> {
         let layout = self
             .quantization()
@@ -652,6 +810,28 @@ impl TensorData {
                 u16::from_be_bytes(a)
             }
         };
+        if self.type_id == 13 {
+            return Ok(match field {
+                0 | 1 => f64::from(u16_at(field * 2)),
+                2..=9 => f64::from(q5_k_scale_offset(b, field - 2).0),
+                10..=17 => f64::from(q5_k_scale_offset(b, field - 10).1),
+                _ => f64::from(q5_k_code(b, field - layout.metadata.len())),
+            });
+        }
+        if self.type_id == 14 {
+            return Ok(match field {
+                0 => f64::from(u16_at(Q6_K_SCALE_OFFSET)),
+                1..=16 => f64::from(q6_k_subscale(b, field - 1)),
+                _ => f64::from(q6_k_code(b, field - layout.metadata.len())),
+            });
+        }
+        if self.type_id == 21 {
+            return Ok(match field {
+                0 => f64::from(u16_at(0)),
+                1..=8 => f64::from(iq3_s::subscale(b, field - 1)),
+                _ => f64::from(iq3_s::code(b, field - layout.metadata.len())),
+            });
+        }
         if self.type_id == 23 {
             return Ok(if field == 0 {
                 f64::from(u16_at(0))
@@ -659,12 +839,7 @@ impl TensorData {
                 f64::from(iq4_xs_subscale(b, u16_at(2), field - 1))
             } else {
                 let j = field - layout.metadata.len();
-                let packed = b[8 + (j / 32) * 16 + j % 16];
-                f64::from(if j % 32 < 16 {
-                    packed & 15
-                } else {
-                    packed >> 4
-                })
+                f64::from(split_nibble_code(&b[8 + (j / 32) * 16..], j % 32))
             });
         }
         if field < layout.metadata.len() {
@@ -680,18 +855,14 @@ impl TensorData {
             return Ok(f64::from(b[offset + j] as i8));
         }
         let packed = match self.type_id {
-            2 => 2,
+            2 | 20 => 2,
             3 => 4,
             6 => 6,
             7 => 8,
             39 => 1,
             _ => unreachable!(),
         };
-        let mut q = if j < 16 {
-            b[packed + j] & 15
-        } else {
-            b[packed + j - 16] >> 4
-        };
+        let mut q = split_nibble_code(&b[packed..], j);
         if self.type_id == 6 || self.type_id == 7 {
             let a: [u8; 4] = b[packed - 4..packed].try_into().unwrap();
             let high = if self.little {
@@ -704,6 +875,56 @@ impl TensorData {
         Ok(f64::from(q))
     }
 }
+
+// Numbering follows GGML's scalar dequantizers in ggml-quants.c.
+fn split_nibble_code(codes: &[u8], index: usize) -> u8 {
+    let packed = codes[index % 16];
+    if index < 16 {
+        packed & 15
+    } else {
+        packed >> 4
+    }
+}
+
+fn q5_k_scale_offset(block: &[u8], group: usize) -> (u8, u8) {
+    let fields = &block[4..16];
+    if group < 4 {
+        (fields[group] & 63, fields[group + 4] & 63)
+    } else {
+        let packed = fields[group + 4];
+        (
+            (packed & 15) | ((fields[group - 4] >> 6) << 4),
+            (packed >> 4) | ((fields[group] >> 6) << 4),
+        )
+    }
+}
+
+fn q5_k_code(block: &[u8], index: usize) -> u8 {
+    let group = index / 32;
+    let lane = index % 32;
+    let low = (block[48 + group / 2 * 32 + lane] >> (4 * (group % 2))) & 15;
+    let high = (block[16 + lane] >> group) & 1;
+    low | (high << 4)
+}
+
+const Q6_K_SCALE_OFFSET: usize = 208;
+
+fn q6_k_subscale(block: &[u8], group: usize) -> i8 {
+    block[192 + group] as i8
+}
+
+fn q6_k_code(block: &[u8], index: usize) -> u8 {
+    let half = index / 128;
+    let group = index % 128 / 32;
+    let lane = index % 32;
+    let low = (block[half * 64 + group % 2 * 32 + lane] >> (4 * (group / 2))) & 15;
+    let high = (block[128 + half * 32 + lane] >> (2 * group)) & 3;
+    low | (high << 4)
+}
+
+const IQ4_NL_VALUES: [f32; 16] = [
+    -127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89., 113.,
+];
 
 // Unsigned six-bit storage code; decoding subtracts 32 from this value.
 fn iq4_xs_subscale(block: &[u8], high: u16, group: usize) -> u8 {

@@ -324,24 +324,27 @@ impl Statistics {
                     };
                     result.metadata.push((label, stats));
                 }
-                let subscales: Vec<_> = layout
-                    .metadata
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, label)| label.starts_with("Subscale").then_some(i))
-                    .collect();
-                if !subscales.is_empty() {
-                    let n = subscales.len() as u64;
+                for (prefix, label) in [("Subscale", "Subscales"), ("Suboffset", "Suboffsets")] {
+                    let fields: Vec<_> = layout
+                        .metadata
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, field)| field.starts_with(prefix).then_some(i))
+                        .collect();
+                    if fields.is_empty() {
+                        continue;
+                    }
+                    let n = fields.len() as u64;
                     let Some(stats) =
                         Self::collect(count * n, QUANTIZED_BINS, cancel, None, None, |i| {
                             let value =
-                                data.quantized_number(first + i / n, subscales[(i % n) as usize])?;
+                                data.quantized_number(first + i / n, fields[(i % n) as usize])?;
                             Ok((value, None))
                         })?
                     else {
                         return Ok(None);
                     };
-                    result.metadata.push(("Subscales", stats));
+                    result.metadata.push((label, stats));
                 }
             }
         }

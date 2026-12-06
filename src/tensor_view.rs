@@ -143,10 +143,15 @@ impl TensorView {
         let block = column / fields;
         let field = (column % fields) as usize;
         match layout.metadata.get(field) {
-            Some(label) => match label.strip_prefix("Subscale") {
-                Some(index) => format!("B{block}.{index} Scale"),
-                None => format!("B{block} {label}"),
-            },
+            Some(label) => {
+                if let Some(index) = label.strip_prefix("Subscale") {
+                    format!("B{block}.{index} Scale")
+                } else if let Some(index) = label.strip_prefix("Suboffset") {
+                    format!("B{block}.{index} Min")
+                } else {
+                    format!("B{block} {label}")
+                }
+            }
             None => self.logical_column(column).to_string(),
         }
     }
