@@ -246,6 +246,7 @@ fn pad_png_vertically(data: &[u8], top: u32, bottom: u32) -> Option<Vec<u8>> {
 pub(crate) struct MathImage {
     pub png: Vec<u8>,
     pub width_columns: u16,
+    #[cfg(feature = "ratatui")]
     pub height_rows: u16,
     #[cfg(test)]
     pub height_pixels: u32,
@@ -287,7 +288,7 @@ pub(crate) fn render_math_png(
         ..RenderOptions::default()
     };
     let mut png = render_to_png(&display_list, &render_opts).ok()?;
-    let (px_w, mut px_h) = png_dimensions(&png);
+    let (px_w, px_h) = png_dimensions(&png);
     let baseline_px = (display_list.height as f32 * font_size).round().max(0.0) as u32;
     #[cfg(test)]
     let mut padded_baseline_px = baseline_px;
@@ -303,7 +304,6 @@ pub(crate) fn render_math_png(
                 (cell.y - (unrounded_height % cell.y)) % cell.y
             };
             png = pad_png_vertically(&png, top_pad, bottom_pad)?;
-            px_h += top_pad + bottom_pad;
             #[cfg(test)]
             {
                 padded_baseline_px += top_pad;
@@ -311,20 +311,22 @@ pub(crate) fn render_math_png(
         }
     }
 
-    let (width_columns, height_rows) = if let Some(cell) = terminal_size.cell {
-        (
-            ((px_w as f32 / cell.x as f32).ceil() as u16).max(1),
-            ((px_h as f32 / cell.y as f32).ceil() as u16).max(1),
-        )
+    let width_columns = if let Some(cell) = terminal_size.cell {
+        ((px_w as f32 / cell.x as f32).ceil() as u16).max(1)
     } else {
-        ((input.len() as u16).max(1), 1)
+        (input.len() as u16).max(1)
     };
+    #[cfg(any(test, feature = "ratatui"))]
+    let height_pixels = png_dimensions(&png).1;
     Some(MathImage {
         png,
         width_columns,
-        height_rows,
+        #[cfg(feature = "ratatui")]
+        height_rows: terminal_size.cell.map_or(1, |cell| {
+            ((height_pixels as f32 / cell.y as f32).ceil() as u16).max(1)
+        }),
         #[cfg(test)]
-        height_pixels: px_h,
+        height_pixels,
         #[cfg(test)]
         baseline_pixels: padded_baseline_px,
     })
@@ -414,8 +416,5 @@ mod tests {
         assert_eq!(alpha.height_pixels, 20);
         assert_eq!(beta.height_pixels, 20);
         assert_eq!(field.height_pixels, 20);
-        assert_eq!(alpha.height_rows, 1);
-        assert_eq!(beta.height_rows, 1);
-        assert_eq!(field.height_rows, 1);
     }
 }

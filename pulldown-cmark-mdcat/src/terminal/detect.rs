@@ -6,7 +6,6 @@
 
 //! Detect the terminal application mdcat is running on.
 
-use crate::terminal::capabilities::iterm2::ITerm2Protocol;
 use crate::terminal::capabilities::*;
 use std::fmt::{Display, Formatter};
 
@@ -17,13 +16,6 @@ pub enum TerminalProgram {
     Dumb,
     /// A plain ANSI terminal which supports only standard ANSI formatting.
     Ansi,
-    /// iTerm2.
-    ///
-    /// iTerm2 is a powerful macOS terminal emulator with many formatting features, including images
-    /// and inline links.
-    ///
-    /// See <https://www.iterm2.com> for more information.
-    ITerm2,
     /// Kitty.
     ///
     /// kitty is a fast, featureful, GPU-based terminal emulator with a lot of extensions to the
@@ -31,13 +23,6 @@ pub enum TerminalProgram {
     ///
     /// See <https://sw.kovidgoyal.net/kitty/> for more information.
     Kitty,
-    /// WezTerm
-    ///
-    /// WezTerm is a GPU-accelerated cross-platform terminal emulator and multiplexer.  It's highly
-    /// customizable and supports some terminal extensions.
-    ///
-    /// See <https://wezfurlong.org/wezterm/> for more information.
-    WezTerm,
     /// The built-in terminal in VSCode.
     VSCode,
     /// Ghostty.
@@ -59,9 +44,7 @@ impl Display for TerminalProgram {
         let name = match *self {
             TerminalProgram::Dumb => "dumb",
             TerminalProgram::Ansi => "ansi",
-            TerminalProgram::ITerm2 => "iTerm2",
             TerminalProgram::Kitty => "kitty",
-            TerminalProgram::WezTerm => "WezTerm",
             TerminalProgram::VSCode => "vscode",
             TerminalProgram::Ghostty => "ghostty",
             TerminalProgram::Foot => "foot",
@@ -80,7 +63,6 @@ impl TerminalProgram {
         }
 
         match std::env::var("TERM").ok().as_deref() {
-            Some("wezterm") => Some(Self::WezTerm),
             Some("xterm-kitty") => Some(Self::Kitty),
             Some("xterm-ghostty") => Some(Self::Ghostty),
             Some("foot") => Some(Self::Foot),
@@ -90,8 +72,6 @@ impl TerminalProgram {
 
     fn detect_term_program() -> Option<Self> {
         match std::env::var("TERM_PROGRAM").ok().as_deref() {
-            Some("WezTerm") => Some(Self::WezTerm),
-            Some("iTerm.app") => Some(Self::ITerm2),
             Some("ghostty") => Some(Self::Ghostty),
             Some("vscode") => Some(Self::VSCode),
             _ => None,
@@ -109,17 +89,13 @@ impl TerminalProgram {
     /// (e.g. `sudo`, `ssh`), and thus the most reliable place to check.
     ///
     /// However, `$TERM` only works if the terminal has a dedicated entry in terminfo database. Many
-    /// terminal programs avoid this complexity (even WezTerm only sets `$TERM` if explicitly
-    /// configured to do so), so `mdcat` proceeds to look at other variables.  However, these are
+    /// terminal programs avoid this complexity, so `mdcat` proceeds to look at other variables. These are
     /// generally not as reliable as `$TERM`, because they often do not propagate across SSH or
     /// sudo, and may leak if one terminal program is started from another one.
     ///
     /// # Returns
     ///
     /// - [`TerminalProgram::Kitty`] if `$TERM` is `xterm-kitty`.
-    /// - [`TerminalProgram::WezTerm`] if `$TERM` is `wezterm`.
-    /// - [`TerminalProgram::WezTerm`] if `$TERM_PROGRAM` is `WezTerm`.
-    /// - [`TerminalProgram::ITerm2`] if `$TERM_PROGRAM` is `iTerm.app`.
     /// - [`TerminalProgram::Ghostty`] if `$TERM` is `xterm-ghostty`.
     /// - [`TerminalProgram::Ghostty`] if `$TERM_PROGRAM` is `ghostty`.
     /// - [`TerminalProgram::Ansi`] otherwise.
@@ -134,33 +110,17 @@ impl TerminalProgram {
         let ansi = TerminalCapabilities {
             style: Some(StyleCapability::Ansi),
             image: None,
-            marks: None,
         };
         match self {
             TerminalProgram::Dumb => TerminalCapabilities::default(),
-            TerminalProgram::Ansi => ansi,
-            TerminalProgram::ITerm2 => ansi
-                .with_mark_capability(MarkCapability::ITerm2(ITerm2Protocol))
-                .with_image_capability(ImageCapability::ITerm2(ITerm2Protocol)),
+            TerminalProgram::Ansi
+            | TerminalProgram::VSCode
+            | TerminalProgram::Foot
+            | TerminalProgram::Xterm => ansi,
             TerminalProgram::Kitty => ansi
                 .with_image_capability(ImageCapability::Kitty(self::kitty::KittyGraphicsProtocol)),
-            TerminalProgram::WezTerm => ansi
-                .with_image_capability(ImageCapability::Kitty(self::kitty::KittyGraphicsProtocol)),
-            TerminalProgram::VSCode => ansi,
             TerminalProgram::Ghostty => ansi
                 .with_image_capability(ImageCapability::Kitty(self::kitty::KittyGraphicsProtocol)),
-            #[cfg(feature = "sixel")]
-            TerminalProgram::Foot => {
-                ansi.with_image_capability(ImageCapability::Sixel(self::sixel::SixelProtocol))
-            }
-            #[cfg(not(feature = "sixel"))]
-            TerminalProgram::Foot => ansi,
-            #[cfg(feature = "sixel")]
-            TerminalProgram::Xterm => {
-                ansi.with_image_capability(ImageCapability::Sixel(self::sixel::SixelProtocol))
-            }
-            #[cfg(not(feature = "sixel"))]
-            TerminalProgram::Xterm => ansi,
         }
     }
 }
@@ -179,31 +139,23 @@ mod tests {
     }
 
     #[test]
-    pub fn detect_term_wezterm() {
-        with_vars(vec![("TERM", Some("wezterm"))], || {
-            assert_eq!(TerminalProgram::detect(), TerminalProgram::WezTerm)
-        })
+    pub fn wezterm_uses_ansi_capabilities() {
+        for term in ["wezterm", "xterm-256color"] {
+            with_vars(
+                [("TERM", Some(term)), ("TERM_PROGRAM", Some("WezTerm"))],
+                || assert_eq!(TerminalProgram::detect(), TerminalProgram::Ansi),
+            );
+        }
     }
 
     #[test]
-    pub fn detect_term_program_wezterm() {
-        with_vars(
-            vec![
-                ("TERM", Some("xterm-256color")),
-                ("TERM_PROGRAM", Some("WezTerm")),
-            ],
-            || assert_eq!(TerminalProgram::detect(), TerminalProgram::WezTerm),
-        )
-    }
-
-    #[test]
-    pub fn detect_term_program_iterm2() {
+    pub fn iterm2_uses_ansi_capabilities() {
         with_vars(
             vec![
                 ("TERM", Some("xterm-256color")),
                 ("TERM_PROGRAM", Some("iTerm.app")),
             ],
-            || assert_eq!(TerminalProgram::detect(), TerminalProgram::ITerm2),
+            || assert_eq!(TerminalProgram::detect(), TerminalProgram::Ansi),
         )
     }
 

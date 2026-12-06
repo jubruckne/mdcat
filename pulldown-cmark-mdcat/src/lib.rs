@@ -357,7 +357,6 @@ fn push_tty_with_code_markers<'e>(
         terminal_capabilities: terminal::capabilities::TerminalCapabilities {
             style: settings.terminal_capabilities.style,
             image: settings.terminal_capabilities.image,
-            marks: settings.terminal_capabilities.marks,
         },
         terminal_size: TerminalSize {
             columns: table_columns,

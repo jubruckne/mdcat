@@ -87,13 +87,6 @@ fn test_render() {
         syntax_set: syntax_set(),
         syntax_theme: None,
     };
-    let iterm2_settings = Settings {
-        terminal_capabilities: TerminalProgram::ITerm2.capabilities(),
-        terminal_size: TerminalSize::default(),
-        theme: Theme::default(),
-        syntax_set: syntax_set(),
-        syntax_theme: None,
-    };
 
     glob!("markdown/**/*.md", |markdown_file| {
         let mut settings = insta::Settings::clone_current();
@@ -119,7 +112,6 @@ fn test_render() {
         let _guard = settings.bind_to_scope();
         assert_snapshot!("dumb", render_to_string(markdown_file, &dumb_settings));
         assert_snapshot!("ansi", render_to_string(markdown_file, &ansi_settings));
-        assert_snapshot!("iterm2", render_to_string(markdown_file, &iterm2_settings));
         drop(_guard);
     });
 }
@@ -127,7 +119,7 @@ fn test_render() {
 #[test]
 fn inline_math_image_fallback_preserves_single_pending_space() {
     let settings = Settings {
-        terminal_capabilities: TerminalProgram::ITerm2.capabilities(),
+        terminal_capabilities: TerminalProgram::Kitty.capabilities(),
         terminal_size: TerminalSize::default(),
         theme: Theme::default(),
         syntax_set: syntax_set(),
@@ -343,7 +335,7 @@ fn mermaid_unparsable_diagram_falls_back_to_literal_source() {
 /// intact.
 #[test]
 #[cfg(feature = "svg")]
-fn svg_image_renders_as_inline_image_on_every_svg_capable_protocol() {
+fn svg_image_renders_as_inline_kitty_image() {
     let cwd = std::env::current_dir().expect("Require working directory");
     // `cwd` for a package's integration tests is the package root (`pulldown-cmark-mdcat/`),
     // whose parent is the workspace root; go through the parent rather than joining a literal
@@ -362,40 +354,16 @@ fn svg_image_renders_as_inline_image_on_every_svg_capable_protocol() {
         .unwrap_or_else(|()| panic!("{svg_path:?} must be an absolute path"));
     let markdown = format!("![Rust logo]({svg_url})\n");
 
-    // One marker per protocol identifying its inline-image escape sequence; each only appears
-    // if `write_inline_image` actually ran, rather than the image falling back to a link.
-    for (name, capabilities, marker) in [
-        (
-            "kitty",
-            TerminalProgram::Kitty.capabilities(),
-            "\u{1b}_Ga=T,t=d,I=1,f=32",
-        ),
-        (
-            "iterm2",
-            TerminalProgram::ITerm2.capabilities(),
-            "\u{1b}]1337;File=",
-        ),
-        (
-            "sixel-via-foot",
-            TerminalProgram::Foot.capabilities(),
-            "\u{1b}[?8452h",
-        ),
-    ] {
-        let settings = Settings {
-            terminal_capabilities: capabilities,
-            terminal_size: TerminalSize::default(),
-            theme: Theme::default(),
-            syntax_set: syntax_set(),
-            syntax_theme: None,
-        };
-        let output = render_markdown_to_string(&markdown, &cwd, &settings);
-        assert!(
-            output.contains(marker),
-            "{name}: expected inline-image marker {marker:?} in output, got {output:?}"
-        );
-        assert!(
-            !output.contains("Rust logo]("),
-            "{name}: image fell back to a text link instead of rendering inline"
-        );
-    }
+    let settings = Settings {
+        terminal_capabilities: TerminalProgram::Kitty.capabilities(),
+        terminal_size: TerminalSize::default(),
+        theme: Theme::default(),
+        syntax_set: syntax_set(),
+        syntax_theme: None,
+    };
+    let output = render_markdown_to_string(&markdown, &cwd, &settings);
+    assert!(
+        output.contains("\u{1b}_Ga=T,t=d,I=1,f=32"),
+        "expected a kitty inline image escape sequence, got: {output:?}"
+    );
 }

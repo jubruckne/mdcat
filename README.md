@@ -236,19 +236,18 @@ and `--theme nord` (left to right), using [JetBrains Mono].
 
 ## Features
 
-`mdcat` works best with [iTerm2], [WezTerm], [kitty], and [Ghostty], and a good terminal font with italic characters.
+`mdcat` works best with [kitty] or [Ghostty] and a terminal font with italic characters.
 Then it
 
 - nicely renders all basic CommonMark syntax, plus definition lists,
 - renders footnotes and inline markup in table cells,
 - highlights code blocks with syntax definitions from [bat] (TOML, TypeScript, Dockerfile, Zig, Nix, and more),
   using the colour theme of your choice — including any theme [bat] supports via `$BAT_THEME`,
-- renders inline and display math, as PNGs through the iTerm2 or kitty image protocol, and as Unicode substitutions otherwise,
+- renders inline and display math as PNGs through the kitty image protocol or as Unicode substitutions,
 - renders [Mermaid][mermaid] diagrams (flowcharts, sequence diagrams, and more) in fenced ` ```mermaid ` code blocks,
   as PNGs through an image protocol, and as Unicode diagrams otherwise,
 - renders [GFM alerts][gfm-alerts] (`[!NOTE]`, `[!TIP]`, `[!WARNING]`, etc.) with coloured borders and icons,
 - shows [links][osc8], and also images inline in supported terminals (see above, where "Rust" is a clickable link!),
-- adds jump marks for headings in [iTerm2] (jump forwards and backwards with <key>⇧⌘↓</key> and <key>⇧⌘↑</key>),
 - ships nine built-in colour themes (`catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-browse`, `gruvbox-light`,
   `dracula`, `nord`, `solarized-dark`, `solarized-light`) plus auto dark/light detection,
   (`gruvbox-browse` separates periwinkle-blue links from yellow inline code),
@@ -258,31 +257,28 @@ Then it
 - can watch a file and re-render it on every save with `--watch`, for a live preview while editing,
 - can fuzzy-find a Markdown file to render, via `mdpick` (see below), if you have [fzf] installed.
 
-| Terminal                               | Basic syntax | Syntax highlighting | Images | Math  | Jump marks |
-| :------------------------------------- | :----------: | :-----------------: | :----: | :---: | :--------: |
-| Basic ANSI¹                            |      ✓       |          ✓          |        |  ✓³   |            |
-| Windows console (cmd.exe, PowerShell)⁶ |      ✓       |          ✓          |        |  ✓³   |            |
-| Windows Terminal⁶                      |      ✓       |          ✓          |        |  ✓³   |            |
-| [iTerm2]                               |      ✓       |          ✓          |   ✓²   |  ✓³   |     ✓      |
-| [kitty]                                |      ✓       |          ✓          |   ✓²   |  ✓³   |            |
-| [WezTerm]                              |      ✓       |          ✓          |   ✓²   |  ✓³   |            |
-| [VSCode]                               |      ✓       |          ✓          |        |  ✓³   |            |
-| [Ghostty]                              |      ✓       |          ✓          |   ✓²   |  ✓³   |            |
-| [foot]⁴                                |      ✓       |          ✓          |   ✓²   | ✓³‧⁵  |            |
-| [xterm]⁴                               |      ✓       |          ✓          |   ✓²   | ✓³‧⁵  |            |
+| Terminal                               | Basic syntax | Syntax highlighting | Images | Math |
+| :------------------------------------- | :----------: | :-----------------: | :----: | :--: |
+| Basic ANSI¹                            |      ✓       |          ✓          |        |  ✓³  |
+| Windows console (cmd.exe, PowerShell)⁴ |      ✓       |          ✓          |        |  ✓³  |
+| Windows Terminal⁴                      |      ✓       |          ✓          |        |  ✓³  |
+| [kitty]                                |      ✓       |          ✓          |   ✓²   |  ✓³  |
+| [VSCode]                               |      ✓       |          ✓          |        |  ✓³  |
+| [Ghostty]                              |      ✓       |          ✓          |   ✓²   |  ✓³  |
+| [foot]                                 |      ✓       |          ✓          |        |  ✓³  |
+| [xterm]                                |      ✓       |          ✓          |        |  ✓³  |
 
 1. mdcat requires that the terminal supports strikethrough formatting and [inline links][osc8].
    This includes most modern terminal emulators, such as KDE Konsole or anything based on VTE, GNOME's terminal emulation library.
    But mdcat likely won't work well on old terminals that lack these features (e.g. the Linux text console).
 2. SVG images are rendered with [resvg], see [SVG support].
-3. On terminals with the iTerm2, kitty, or Sixel image protocol, math is rendered as PNG images.
+3. On terminals with the kitty image protocol, math is rendered as PNG images.
    Otherwise mdcat uses Unicode substitutions.
-4. Uses Sixel for images, which is also supported by many other terminals.
-   The capability detection logic would need to be extended to also provide the feature on other terminals, though.
-5. Inline math with Sixel breaks the layout, as it causes vertical scrolling that is not taking into account.
-6. mdcat doesn't detect Windows Terminal or the legacy console host specifically (there's no check for
-   `$WT_SESSION`, for instance), so both fall back to the Basic ANSI tier: no image protocol and no jump marks,
+4. mdcat doesn't detect Windows Terminal or the legacy console host specifically (there's no check for
+   `$WT_SESSION`, for instance), so both fall back to the Basic ANSI tier,
    regardless of which shell (cmd.exe, PowerShell, or PowerShell 7) runs inside them.
+
+The interactive viewer also supports SIXEL images on compatible terminals.
 
 Not supported:
 
@@ -291,8 +287,6 @@ Not supported:
 [bat]: https://github.com/sharkdp/bat
 [gfm-alerts]: https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts
 [osc8]: https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda
-[iterm2]: https://www.iterm2.com
-[WezTerm]: https://wezfurlong.org/wezterm/
 [kitty]: https://sw.kovidgoyal.net/kitty/
 [resvg]: https://github.com/RazrFalcon/resvg
 [SVG support]: https://github.com/RazrFalcon/resvg#svg-support

@@ -8,6 +8,14 @@ Use `cargo release` to create a new release.
 
 ## [Unreleased]
 
+### Removed
+
+- SIXEL encoding and detection for inline output. The interactive viewer still supports SIXEL
+  through `ratatui-image`.
+- iTerm2 image output and heading marks. On iTerm2, the interactive viewer uses half-block graphics
+  when it cannot select Kitty or SIXEL.
+- Dedicated WezTerm detection. WezTerm uses the ANSI fallback for inline output.
+
 ## [2.19.0] – 2026-10-19
 
 ### Added

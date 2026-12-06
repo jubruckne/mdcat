@@ -9,6 +9,7 @@
 use std::io::Result;
 
 use crate::terminal::PixelSize;
+#[cfg(any(test, feature = "image-processing"))]
 use crate::TerminalSize;
 
 #[cfg(all(feature = "svg", feature = "image-processing"))]
@@ -38,6 +39,7 @@ pub fn render_svg_to_png_within(svg: &[u8], bounds: PixelSize) -> Result<Vec<u8>
 ///
 /// Falls back to the SVG's native size (`scale` `1.0`) if that size can't be determined, or if
 /// `terminal_size` doesn't report a cell size.
+#[cfg(feature = "image-processing")]
 pub fn render_svg_to_png_for_terminal(svg: &[u8], terminal_size: TerminalSize) -> Result<Vec<u8>> {
     let scale = implementation::native_size(svg)
         .and_then(|(width, height)| scale_to_fill_terminal(width, height, terminal_size))
@@ -52,6 +54,7 @@ pub fn render_svg_to_png_for_terminal(svg: &[u8], terminal_size: TerminalSize) -
 /// pixel width if it would overflow.
 ///
 /// Returns `None` if `width`/`height` is zero, or if `terminal_size` has no cell size.
+#[cfg(any(test, feature = "image-processing"))]
 fn scale_to_fill_terminal(width: u32, height: u32, size: TerminalSize) -> Option<f32> {
     if width == 0 || height == 0 {
         return None;
@@ -81,6 +84,7 @@ mod tests {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100">
             <g id="graph0">
               <rect width="400" height="100" fill="white"/>
+              <g/>
               <rect x="80" y="30" width="240" height="40" fill="red" stroke="black" stroke-width="6"/>
             </g>
             </svg>"#;
@@ -269,7 +273,9 @@ mod implementation {
                 let usvg::Node::Path(path) = node else {
                     return false;
                 };
-                let bounds = path.abs_bounding_box();
+                let Some(bounds) = path.abs_bounding_box() else {
+                    return false;
+                };
                 // SVG width and height can be rounded independently of the viewBox.
                 path.stroke().is_none()
                     && bounds.left() <= 1.0
@@ -279,7 +285,7 @@ mod implementation {
             });
             let (left, right) = children[usize::from(skip_background)..]
                 .iter()
-                .map(usvg::Node::abs_stroke_bounding_box)
+                .filter_map(usvg::Node::abs_stroke_bounding_box)
                 .fold((size.width(), 0.0_f32), |(left, right), bounds| {
                     (left.min(bounds.left()), right.max(bounds.right()))
                 });
@@ -365,6 +371,7 @@ mod implementation {
     }
 
     /// Return the native (unscaled) pixel size of an SVG image, or `None` if it fails to parse.
+    #[cfg(feature = "image-processing")]
     pub fn native_size(svg: &[u8]) -> Option<(u32, u32)> {
         let size = parse_svg(svg).ok()?.size().to_int_size();
         Some((size.width(), size.height()))
@@ -389,6 +396,7 @@ mod implementation {
     }
 
     /// SVG support is compiled out, so the native size can never be determined.
+    #[cfg(feature = "image-processing")]
     pub fn native_size(_svg: &[u8]) -> Option<(u32, u32)> {
         None
     }

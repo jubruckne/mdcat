@@ -450,25 +450,6 @@ mod cli {
     }
 
     #[test]
-    fn image_protocol_env_var_forces_iterm2_escape_sequence() {
-        let mut child = cargo_mdcat()
-            .args(["--ansi", "-"])
-            .env("MDCAT_IMAGE_PROTOCOL", "iterm2")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write!(child.stdin.take().unwrap(), "{}", image_markdown()).unwrap();
-        let output = child.wait_with_output().unwrap();
-        let stdout = std::str::from_utf8(&output.stdout).unwrap();
-        assert!(output.status.success());
-        assert!(
-            stdout.contains("\x1b]1337;File="),
-            "expected an iTerm2 inline image escape sequence, got: {stdout:?}"
-        );
-    }
-
-    #[test]
     fn image_protocol_flag_overrides_env_var() {
         let mut child = cargo_mdcat()
             .args(["--ansi", "--image-protocol=kitty", "-"])

@@ -40,7 +40,9 @@ use write::*;
 
 use crate::render::data::{CurrentLine, CurrentTable};
 use crate::render::state::MarginControl::NoMargin;
-use crate::terminal::capabilities::{ImageCapability, StyleCapability};
+use crate::terminal::capabilities::{
+    kitty::KittyGraphicsProtocol, ImageCapability, StyleCapability,
+};
 use crate::terminal::osc::{clear_link, set_link_url};
 pub use data::StateData;
 
@@ -120,87 +122,29 @@ fn render_math_image(
     settings: &Settings,
     math: &str,
     display_mode: bool,
-) -> Option<math::MathImage> {
-    match settings.terminal_capabilities.image.as_ref()? {
-        ImageCapability::Kitty(_) | ImageCapability::ITerm2(_) => {}
-        #[cfg(feature = "sixel")]
-        ImageCapability::Sixel(_) => {}
-    }
-    math::render_math_png(
+) -> Option<(KittyGraphicsProtocol, math::MathImage)> {
+    let ImageCapability::Kitty(kitty) = settings.terminal_capabilities.image?;
+    let img = math::render_math_png(
         math,
         display_mode,
         &settings.terminal_size,
         &settings.theme.math_style,
-    )
+    )?;
+    Some((kitty, img))
 }
 
-/// Write a prepared math PNG image. Returns (width_cols, height_rows) on success.
-fn write_math_image<W: Write>(
-    writer: &mut W,
+fn render_mermaid_image(
     settings: &Settings,
-    img: math::MathImage,
-    move_cursor: bool,
-) -> Result<(u16, u16, bool)> {
-    let dims = (img.width_columns, img.height_rows);
-    let cursor_moved = match settings.terminal_capabilities.image.as_ref() {
-        Some(ImageCapability::Kitty(k)) => {
-            k.write_png_data(writer, img.png, move_cursor)?;
-            move_cursor
-        }
-        Some(ImageCapability::ITerm2(i)) => {
-            i.write_png_data(writer, &img.png)?;
-            false
-        }
-        #[cfg(feature = "sixel")]
-        Some(ImageCapability::Sixel(s)) => {
-            s.write_png_data(writer, &img.png)?;
-            false
-        }
-        None => return Ok((0, 0, false)),
-    };
-    Ok((dims.0, dims.1, cursor_moved))
-}
-
-fn render_mermaid_image(settings: &Settings, source: &str) -> Option<mermaid::MermaidImage> {
-    match settings.terminal_capabilities.image.as_ref()? {
-        ImageCapability::Kitty(_) | ImageCapability::ITerm2(_) => {}
-        #[cfg(feature = "sixel")]
-        ImageCapability::Sixel(_) => {}
-    }
-    mermaid::render_mermaid_png(
+    source: &str,
+) -> Option<(KittyGraphicsProtocol, Vec<u8>)> {
+    let ImageCapability::Kitty(kitty) = settings.terminal_capabilities.image?;
+    let png = mermaid::render_mermaid_png(
         source,
-        &settings.terminal_size,
         &settings.theme.mermaid_style,
         settings.theme.is_dark,
         settings.theme.mermaid_palette,
-    )
-}
-
-/// Write a prepared Mermaid PNG image. Returns (width_cols, height_rows, cursor_moved) on success.
-fn write_mermaid_image<W: Write>(
-    writer: &mut W,
-    settings: &Settings,
-    img: mermaid::MermaidImage,
-    move_cursor: bool,
-) -> Result<(u16, u16, bool)> {
-    let dims = (img.width_columns, img.height_rows);
-    let cursor_moved = match settings.terminal_capabilities.image.as_ref() {
-        Some(ImageCapability::Kitty(k)) => {
-            k.write_png_data(writer, img.png, move_cursor)?;
-            move_cursor
-        }
-        Some(ImageCapability::ITerm2(i)) => {
-            i.write_png_data(writer, &img.png)?;
-            false
-        }
-        #[cfg(feature = "sixel")]
-        Some(ImageCapability::Sixel(s)) => {
-            s.write_png_data(writer, &img.png)?;
-            false
-        }
-        None => return Ok((0, 0, false)),
-    };
-    Ok((dims.0, dims.1, cursor_moved))
+    )?;
+    Some((kitty, png))
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -255,7 +199,6 @@ pub fn write_event<'a, W: Write>(
             if attrs.margin_before != NoMargin {
                 writeln!(writer)?;
             }
-            write_mark(writer, &settings.terminal_capabilities)?;
 
             State::stack_onto(TopLevelAttrs::margin_before())
                 .current(write_start_heading(
@@ -1196,11 +1139,8 @@ pub fn write_event<'a, W: Write>(
                 quote_depth,
                 border_style,
             );
-            if let Some(img) = render_mermaid_image(settings, &source) {
-                let (_, _, cursor_moved) = write_mermaid_image(writer, settings, img, true)?;
-                if !cursor_moved {
-                    writeln!(writer)?;
-                }
+            if let Some((kitty, png)) = render_mermaid_image(settings, &source) {
+                kitty.write_png_data(writer, png, true)?;
             } else if let Some(text) = mermaid::render_mermaid_text(&source) {
                 for line in LinesWithEndings::from(&text) {
                     write!(writer, "{}", prefix)?;
@@ -1921,7 +1861,7 @@ pub fn write_event<'a, W: Write>(
 
         // Inline math
         (Stacked(stack, Inline(state, attrs)), InlineMath(math)) => {
-            if let Some(img) = render_math_image(settings, &math, false) {
+            if let Some((kitty, img)) = render_math_image(settings, &math, false) {
                 let mut length = data.current_line.length;
                 if let Some(space) = data.current_line.trailing_space.as_ref() {
                     write!(writer, "{}", space)?;
@@ -1935,37 +1875,12 @@ pub fn write_event<'a, W: Write>(
                     length = attrs.indent;
                 }
 
-                let img_cols = match settings.terminal_capabilities.image.as_ref() {
-                    Some(ImageCapability::Kitty(_)) => {
-                        // Kitty with move_cursor=false places the image at the cursor
-                        // without affecting cursor position or causing line displacement,
-                        // so no pre-allocation is needed. Pre-allocating newlines causes
-                        // terminal scrolling which shifts the image onto the wrong line.
-                        write!(writer, "\x1b7")?;
-                        let (cols, _, _) = write_math_image(writer, settings, img, false)?;
-                        write!(writer, "\x1b8")?;
-                        if cols > 0 {
-                            write!(writer, "\x1b[{}C", cols)?;
-                        }
-                        cols
-                    }
-                    _ => {
-                        // For iTerm2 and Sixel, pre-allocate vertical space below the
-                        // current line so the image doesn't overwrite subsequent content.
-                        for _ in 0..img.height_rows {
-                            writeln!(writer)?;
-                        }
-                        write!(writer, "\x1b[{}A", img.height_rows)?;
-                        write!(writer, "\x1b[{}G", u32::from(length) + 1)?;
-                        write!(writer, "\x1b7")?;
-                        let (cols, _, _) = write_math_image(writer, settings, img, false)?;
-                        write!(writer, "\x1b8")?;
-                        if cols > 0 {
-                            write!(writer, "\x1b[{}C", cols)?;
-                        }
-                        cols
-                    }
-                };
+                let img_cols = img.width_columns;
+                // Place the image without moving the cursor, then advance by its width.
+                write!(writer, "\x1b7")?;
+                kitty.write_png_data(writer, img.png, false)?;
+                write!(writer, "\x1b8")?;
+                write!(writer, "\x1b[{img_cols}C")?;
                 return Ok(stack
                     .current(Inline(state, attrs))
                     .and_data(data.current_line(CurrentLine {
@@ -2001,11 +1916,8 @@ pub fn write_event<'a, W: Write>(
             if attrs.margin_before != NoMargin {
                 writeln!(writer)?;
             }
-            if let Some(img) = render_math_image(settings, &math, true) {
-                let (_, _, cursor_moved) = write_math_image(writer, settings, img, true)?;
-                if !cursor_moved {
-                    writeln!(writer)?;
-                }
+            if let Some((kitty, img)) = render_math_image(settings, &math, true) {
+                kitty.write_png_data(writer, img.png, true)?;
                 return TopLevel(TopLevelAttrs::margin_before()).and_data(data).ok();
             }
             let rendered = math::render_math_unicode(&math);
@@ -2023,11 +1935,8 @@ pub fn write_event<'a, W: Write>(
             if attrs.margin_before != NoMargin {
                 writeln!(writer)?;
             }
-            if let Some(img) = render_math_image(settings, &math, true) {
-                let (_, _, cursor_moved) = write_math_image(writer, settings, img, true)?;
-                if !cursor_moved {
-                    writeln!(writer)?;
-                }
+            if let Some((kitty, img)) = render_math_image(settings, &math, true) {
+                kitty.write_png_data(writer, img.png, true)?;
                 return stack
                     .current(attrs.with_margin_before().into())
                     .and_data(data)
@@ -2051,11 +1960,8 @@ pub fn write_event<'a, W: Write>(
         // Display math inside inline context (e.g. paragraph)
         (Stacked(stack, Inline(state, attrs)), DisplayMath(math)) => {
             writeln!(writer)?;
-            if let Some(img) = render_math_image(settings, &math, true) {
-                let (_, _, cursor_moved) = write_math_image(writer, settings, img, true)?;
-                if !cursor_moved {
-                    writeln!(writer)?;
-                }
+            if let Some((kitty, img)) = render_math_image(settings, &math, true) {
+                kitty.write_png_data(writer, img.png, true)?;
                 return Ok(stack
                     .current(Inline(state, attrs))
                     .and_data(data.current_line(CurrentLine::empty())));

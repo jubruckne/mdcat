@@ -1,8 +1,0 @@
----
-source: pulldown-cmark-mdcat/tests/render.rs
-expression: "render_to_string(markdown_file, &iterm2_settings)"
-input_file: pulldown-cmark-mdcat/tests/markdown/commonmark-spec/244-block_quotes.md
----
-[36m│[0m [3mfoo[0m
-[36m│[0m 
-[36m│[0m [3mbar[0m

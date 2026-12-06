@@ -12,16 +12,9 @@ use merman::{MermaidConfig, Renderer};
 use serde_json::json;
 
 use crate::resources::svg::render_svg_to_png_scaled;
-use crate::terminal::TerminalSize;
 use crate::theme::MermaidPalette;
 
-use super::math::{png_dimensions, style_to_ratex_color};
-
-pub(crate) struct MermaidImage {
-    pub png: Vec<u8>,
-    pub width_columns: u16,
-    pub height_rows: u16,
-}
+use super::math::style_to_ratex_color;
 
 /// Default raster upscale for diagram types not listed in [`raster_scale_for`].
 ///
@@ -470,31 +463,17 @@ fn render_mermaid_svg_fixed<'a>(
 /// unavailable (the `svg` feature is disabled).
 pub(crate) fn render_mermaid_png(
     input: &str,
-    terminal_size: &TerminalSize,
     mermaid_style: &Style,
     is_dark: bool,
     mermaid_palette: MermaidPalette,
-) -> Option<MermaidImage> {
+) -> Option<Vec<u8>> {
     let (svg, diagram_type) =
         render_mermaid_svg_fixed(input, mermaid_style, is_dark, mermaid_palette)?;
-    let png = render_svg_to_png_scaled(svg.as_bytes(), raster_scale_for(diagram_type))
+    render_svg_to_png_scaled(svg.as_bytes(), raster_scale_for(diagram_type))
         .inspect_err(
             |error| tracing::debug!(%error, diagram_type, "Failed to rasterize Mermaid SVG"),
         )
-        .ok()?;
-    let (px_w, px_h) = png_dimensions(&png);
-    let (width_columns, height_rows) = match terminal_size.cell {
-        Some(cell) => (
-            ((px_w as f32 / cell.x as f32).ceil() as u16).max(1),
-            ((px_h as f32 / cell.y as f32).ceil() as u16).max(1),
-        ),
-        None => (1, 1),
-    };
-    Some(MermaidImage {
-        png,
-        width_columns,
-        height_rows,
-    })
+        .ok()
 }
 
 /// Render a Mermaid diagram as Unicode text, for terminals without image support.
@@ -521,33 +500,21 @@ mod tests {
     #[test]
     #[cfg(feature = "svg")]
     fn render_png_simple_flowchart() {
-        let terminal_size = crate::terminal::TerminalSize {
-            columns: 80,
-            rows: 24,
-            pixels: Some(crate::terminal::PixelSize { x: 800, y: 480 }),
-            cell: Some(crate::terminal::PixelSize { x: 10, y: 20 }),
-        };
-        let img = render_mermaid_png(
+        let png = render_mermaid_png(
             "flowchart TD\nA[Start] --> B[Done]",
-            &terminal_size,
             &yellow(),
             true,
             MermaidPalette::Generic,
-        );
-        assert!(img.is_some());
-        let img = img.unwrap();
-        assert!(img.png.len() > 100);
-        assert_eq!(&img.png[1..4], b"PNG");
-        assert!(img.width_columns > 0);
-        assert!(img.height_rows > 0);
+        )
+        .unwrap();
+        assert!(png.len() > 100);
+        assert_eq!(&png[1..4], b"PNG");
     }
 
     #[test]
     fn render_png_invalid_diagram_returns_none() {
-        let terminal_size = crate::terminal::TerminalSize::default();
         assert!(render_mermaid_png(
             "not a mermaid diagram at all {{{",
-            &terminal_size,
             &yellow(),
             true,
             MermaidPalette::Generic,

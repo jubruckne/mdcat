@@ -24,7 +24,7 @@ use crate::render::data::{
 };
 use crate::render::highlighting::highlighter;
 use crate::render::state::*;
-use crate::terminal::capabilities::{MarkCapability, StyleCapability, TerminalCapabilities};
+use crate::terminal::capabilities::{StyleCapability, TerminalCapabilities};
 use crate::terminal::osc::{clear_link, set_link_url};
 use crate::terminal::TerminalSize;
 use crate::theme::CombineStyle;
@@ -225,16 +225,6 @@ pub fn write_styled_and_wrapped<W: Write, S: AsRef<str>>(
                 }
             }
         }
-    }
-}
-
-pub fn write_mark<W: Write>(writer: &mut W, capabilities: &TerminalCapabilities) -> Result<()> {
-    if let Some(mark) = capabilities.marks {
-        match mark {
-            MarkCapability::ITerm2(marks) => marks.set_mark(writer),
-        }
-    } else {
-        Ok(())
     }
 }
 

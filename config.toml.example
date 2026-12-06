@@ -39,7 +39,7 @@ local_only = false
 # --fail).
 fail_fast = false
 # Force a specific inline image protocol instead of auto-detecting one from the terminal (same
-# as --image-protocol/$MDCAT_IMAGE_PROTOCOL). One of: none, iterm2, kitty, sixel.
+# as --image-protocol/$MDCAT_IMAGE_PROTOCOL). One of: none, kitty.
 image_protocol = "kitty"
 # Expand tabs in the input to spaces, using this tab stop width, before parsing (same as --tabs).
 # Off by default (omit this key), so literal tabs pass through unchanged.

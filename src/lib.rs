@@ -275,7 +275,6 @@ pub fn process_file(
                 pulldown_cmark_mdcat::terminal::capabilities::TerminalCapabilities {
                     style: settings.terminal_capabilities.style,
                     image: settings.terminal_capabilities.image,
-                    marks: settings.terminal_capabilities.marks,
                 },
             terminal_size: image_size,
             syntax_set: settings.syntax_set,
@@ -317,7 +316,6 @@ pub fn process_file(
                 pulldown_cmark_mdcat::terminal::capabilities::TerminalCapabilities {
                     style: settings.terminal_capabilities.style,
                     image: None,
-                    marks: None,
                 },
             terminal_size: settings.terminal_size,
             syntax_set: settings.syntax_set,

@@ -13,8 +13,6 @@ mod size;
 
 pub mod capabilities;
 mod detect;
-#[cfg(feature = "sixel")]
-pub mod sixel_probe;
 
 pub use self::detect::TerminalProgram;
 pub use self::size::{PixelSize, TerminalSize};

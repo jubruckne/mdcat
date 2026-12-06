@@ -62,13 +62,8 @@ pub enum ThemeChoice {
 pub enum ImageProtocolChoice {
     /// Disable inline images entirely.
     None,
-    /// iTerm2's inline image protocol.
-    #[value(name = "iterm2")]
-    ITerm2,
     /// The kitty terminal graphics protocol.
     Kitty,
-    /// The sixel image protocol.
-    Sixel,
 }
 
 impl ImageProtocolChoice {
@@ -76,14 +71,12 @@ impl ImageProtocolChoice {
     pub fn to_image_capability(
         self,
     ) -> Option<pulldown_cmark_mdcat::terminal::capabilities::ImageCapability> {
-        use pulldown_cmark_mdcat::terminal::capabilities::{iterm2, kitty, sixel, ImageCapability};
+        use pulldown_cmark_mdcat::terminal::capabilities::{kitty, ImageCapability};
         match self {
             ImageProtocolChoice::None => None,
-            ImageProtocolChoice::ITerm2 => Some(ImageCapability::ITerm2(iterm2::ITerm2Protocol)),
             ImageProtocolChoice::Kitty => {
                 Some(ImageCapability::Kitty(kitty::KittyGraphicsProtocol))
             }
-            ImageProtocolChoice::Sixel => Some(ImageCapability::Sixel(sixel::SixelProtocol)),
         }
     }
 }

@@ -21,6 +21,7 @@ use ::ratatui::layout::Rect;
 use ::ratatui::style::{Color, Modifier, Style};
 use ::ratatui::text::{Line, Span, Text};
 use ::ratatui::widgets::{Block, Paragraph, StatefulWidget, Widget};
+use ::ratatui_image::picker::cap_parser::QueryStdioOptions;
 pub use ::ratatui_image::picker::{
     Capability as ImageCapability, Picker as ImagePicker, ProtocolType as ImageProtocol,
 };
@@ -169,7 +170,7 @@ impl<'a> Renderer<'a> {
     /// Return the explicitly configured image picker, if any.
     pub fn configured_image_picker(&self) -> Option<ImagePicker> {
         match &self.options.image_mode {
-            ImageMode::Picker(picker) => Some(picker.clone()),
+            ImageMode::Picker(picker) => Some(supported_image_picker(picker.clone())),
             ImageMode::TextOnly | ImageMode::Auto => None,
         }
     }
@@ -240,7 +241,23 @@ impl<'a> Renderer<'a> {
 /// This delegates to `ratatui-image` and writes terminal query sequences. Call it after the TUI
 /// enters the alternate screen and before the event loop starts reading input.
 pub fn detect_image_picker() -> std::result::Result<ImagePicker, ::ratatui_image::errors::Errors> {
-    ImagePicker::from_query_stdio()
+    detect_image_picker_with_options(QueryStdioOptions::default())
+}
+
+/// Probe stdio with explicit Ratatui image query options.
+///
+/// Call this under the same conditions as [`detect_image_picker`].
+pub fn detect_image_picker_with_options(
+    options: QueryStdioOptions,
+) -> std::result::Result<ImagePicker, ::ratatui_image::errors::Errors> {
+    ImagePicker::from_query_stdio_with_options(options).map(supported_image_picker)
+}
+
+fn supported_image_picker(mut picker: ImagePicker) -> ImagePicker {
+    if picker.protocol_type() == ImageProtocol::Iterm2 {
+        picker.set_protocol_type(ImageProtocol::Halfblocks);
+    }
+    picker
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,7 +348,7 @@ impl MdcatWidgetState {
 
     /// Store an image picker for future image-aware rendering.
     pub fn set_image_picker(&mut self, picker: ImagePicker) {
-        self.image_picker = Some(picker);
+        self.image_picker = Some(supported_image_picker(picker));
         self.clear_cache();
     }
 
@@ -1919,8 +1936,10 @@ mod tests {
 
     #[test]
     fn mdcat_widget_state_tracks_configured_image_picker() {
-        let picker = ImagePicker::halfblocks();
-        let renderer = Renderer::new(RenderOptions::default().images(ImageMode::Picker(picker)));
+        let mut picker = ImagePicker::halfblocks();
+        picker.set_protocol_type(ImageProtocol::Iterm2);
+        let renderer =
+            Renderer::new(RenderOptions::default().images(ImageMode::Picker(picker.clone())));
         let backend = TestBackend::new(20, 3);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut state = MdcatWidgetState::new();
@@ -1935,6 +1954,8 @@ mod tests {
             })
             .unwrap();
 
+        assert_eq!(state.image_protocol(), Some(ImageProtocol::Halfblocks));
+        state.set_image_picker(picker);
         assert_eq!(state.image_protocol(), Some(ImageProtocol::Halfblocks));
     }
 }

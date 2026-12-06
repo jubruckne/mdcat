@@ -8,10 +8,7 @@
 
 use crate::resources::InlineImageProtocol;
 
-pub mod iterm2;
 pub mod kitty;
-#[cfg(feature = "sixel")]
-pub mod sixel;
 
 /// The capability of basic styling.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -20,32 +17,17 @@ pub enum StyleCapability {
     Ansi,
 }
 
-/// The capability of the terminal to set marks.
-#[derive(Debug, Copy, Clone)]
-pub enum MarkCapability {
-    /// The terminal supports iTerm2 jump marks.
-    ITerm2(iterm2::ITerm2Protocol),
-}
-
 /// The capability of the terminal to write images inline.
 #[derive(Debug, Copy, Clone)]
 pub enum ImageCapability {
-    /// The terminal understands the iterm2 image protocol.
-    ITerm2(iterm2::ITerm2Protocol),
     /// The terminal understands the kitty graphics protocol.
     Kitty(kitty::KittyGraphicsProtocol),
-    /// The terminal renders images in the sixel protocol.
-    #[cfg(feature = "sixel")]
-    Sixel(sixel::SixelProtocol),
 }
 
 impl ImageCapability {
     pub(crate) fn image_protocol(&self) -> &dyn InlineImageProtocol {
         match self {
-            ImageCapability::ITerm2(t) => t,
             ImageCapability::Kitty(t) => t,
-            #[cfg(feature = "sixel")]
-            ImageCapability::Sixel(t) => t,
         }
     }
 }
@@ -62,8 +44,6 @@ pub struct TerminalCapabilities {
     pub style: Option<StyleCapability>,
     /// How the terminal supports images.
     pub image: Option<ImageCapability>,
-    /// How the terminal supports marks.
-    pub marks: Option<MarkCapability>,
 }
 
 impl Default for TerminalCapabilities {
@@ -72,7 +52,6 @@ impl Default for TerminalCapabilities {
         TerminalCapabilities {
             style: None,
             image: None,
-            marks: None,
         }
     }
 }
@@ -80,11 +59,6 @@ impl Default for TerminalCapabilities {
 impl TerminalCapabilities {
     pub(crate) fn with_image_capability(mut self, cap: ImageCapability) -> Self {
         self.image = Some(cap);
-        self
-    }
-
-    pub(crate) fn with_mark_capability(mut self, cap: MarkCapability) -> Self {
-        self.marks = Some(cap);
         self
     }
 }

@@ -474,41 +474,27 @@ fn main() {
             }
         };
 
-    // lessi handles kitty/sixel image escapes without corrupting scrollback (see GH-45),
+    // lessi handles kitty image escapes without corrupting scrollback (see GH-45),
     // unlike other pagers, so it's exempt from the ansi-only/no-image restrictions below.
     let paginating_with_lessi =
         paginate && resolved_pager_basename().ok().flatten().as_deref() == Some("lessi");
 
-    let (terminal, terminal_was_auto_detected) = if args.no_colour {
-        (TerminalProgram::Dumb, false)
+    let terminal = if args.no_colour {
+        TerminalProgram::Dumb
     } else if args.ansi_only || browse || (paginate && !paginating_with_lessi) {
-        (TerminalProgram::Ansi, false)
+        TerminalProgram::Ansi
     } else if paginating_with_lessi || std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-        (TerminalProgram::detect(), true)
+        TerminalProgram::detect()
     } else {
-        (TerminalProgram::Dumb, false)
+        TerminalProgram::Dumb
     };
 
-    let terminal_capabilities = {
-        let mut caps = terminal.capabilities();
-        if terminal != TerminalProgram::Dumb && (!paginate || paginating_with_lessi) {
-            if let Some(choice) = image_protocol {
-                caps.image = choice.to_image_capability();
-            } else if terminal_was_auto_detected
-                && terminal == TerminalProgram::Ansi
-                && pulldown_cmark_mdcat::terminal::sixel_probe::detect_sixel_via_device_attributes(
-                    100,
-                ) == Some(true)
-            {
-                // $TERM/$TERM_PROGRAM didn't identify a known terminal, but it may still
-                // support Sixel graphics; ask it directly via a Primary Device Attributes
-                // (DA1) query rather than assuming no image support (see GH-56).
-                use pulldown_cmark_mdcat::terminal::capabilities::{sixel, ImageCapability};
-                caps.image = Some(ImageCapability::Sixel(sixel::SixelProtocol));
-            }
-        }
-        caps
-    };
+    let mut terminal_capabilities = terminal.capabilities();
+    if let Some(choice) = image_protocol
+        .filter(|_| terminal != TerminalProgram::Dumb && (!paginate || paginating_with_lessi))
+    {
+        terminal_capabilities.image = choice.to_image_capability();
+    }
 
     if args.detect_and_exit {
         println!("Terminal: {terminal}");

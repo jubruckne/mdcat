@@ -289,10 +289,12 @@ pub fn run(
                     &mut raster_picker
                 };
                 let picker = picker.get_or_insert_with(|| {
-                    Picker::from_query_stdio_with_options(QueryStdioOptions {
-                        kitty_compression,
-                        ..Default::default()
-                    })
+                    pulldown_cmark_mdcat::ratatui::detect_image_picker_with_options(
+                        QueryStdioOptions {
+                            kitty_compression,
+                            ..Default::default()
+                        },
+                    )
                     .unwrap_or_else(|_| Picker::halfblocks())
                 });
                 if image_state

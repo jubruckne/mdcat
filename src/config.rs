@@ -74,7 +74,7 @@ pub struct Defaults {
     pub local_only: Option<bool>,
     /// Default for `--fail`.
     pub fail_fast: Option<bool>,
-    /// Default for `--image-protocol`: `"none"`, `"iterm2"`, `"kitty"`, or `"sixel"`.
+    /// Default for `--image-protocol`: `"none"` or `"kitty"`.
     pub image_protocol: Option<String>,
     /// Default for `--tabs`.
     pub tabs: Option<u16>,
