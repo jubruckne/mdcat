@@ -76,6 +76,30 @@ mod tests {
     use crate::TerminalSize;
 
     #[test]
+    #[cfg(all(feature = "svg", feature = "image-processing"))]
+    fn trims_background_margins_and_retains_strokes_and_fill() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100">
+            <g id="graph0">
+              <rect width="400" height="100" fill="white"/>
+              <rect x="80" y="30" width="240" height="40" fill="red" stroke="black" stroke-width="6"/>
+            </g>
+            </svg>"#;
+        let mut image = super::SvgImage::from_data(svg).unwrap();
+        image.trim_horizontal_margins("graph0", 4.0);
+        assert_eq!(image.dimensions(), (254.0, 100.0));
+
+        let pixels = image
+            .render_region(1.0, PixelSize { x: 0, y: 0 }, PixelSize { x: 254, y: 100 })
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(pixels[(0, 50)].0, [255, 255, 255]);
+        assert_eq!(pixels[(5, 50)].0, [0, 0, 0]);
+        assert_eq!(pixels[(10, 50)].0, [255, 0, 0]);
+        assert_eq!(pixels[(248, 50)].0, [0, 0, 0]);
+        assert_eq!(pixels[(253, 50)].0, [255, 255, 255]);
+    }
+
+    #[test]
     fn scale_to_fill_terminal_rounds_up_to_whole_cell_rows() {
         // A 24x24 icon in a terminal with 20x30px cells: one row tall (24 rounds up to one 30px
         // row), so it should scale up by 30/24.
@@ -214,18 +238,66 @@ mod implementation {
 
     /// An SVG parsed once for rendering at multiple scales and scroll positions.
     #[cfg(feature = "image-processing")]
-    pub struct SvgImage(Tree);
+    pub struct SvgImage {
+        tree: Tree,
+        horizontal_bounds: std::ops::Range<f32>,
+    }
 
     #[cfg(feature = "image-processing")]
     impl SvgImage {
         /// Parse SVG data using the same font configuration as inline SVG images.
         pub fn from_data(svg: &[u8]) -> std::io::Result<Self> {
-            Ok(Self(parse_svg(svg)?))
+            let tree = parse_svg(svg)?;
+            let horizontal_bounds = 0.0..tree.size().width();
+            Ok(Self {
+                tree,
+                horizontal_bounds,
+            })
         }
 
-        /// Return the intrinsic width and height in pixels.
+        /// Fit the horizontal bounds to the contents of a group, with padding in SVG pixels.
+        ///
+        /// A leading fill path covering the canvas is treated as the background. It remains
+        /// visible when rendering but does not count toward the content bounds.
+        pub fn trim_horizontal_margins(&mut self, group_id: &str, padding: f32) {
+            let Some(usvg::Node::Group(group)) = self.tree.node_by_id(group_id) else {
+                return;
+            };
+            let size = self.tree.size();
+            let children = group.children();
+            let skip_background = children.first().is_some_and(|node| {
+                let usvg::Node::Path(path) = node else {
+                    return false;
+                };
+                let bounds = path.abs_bounding_box();
+                // SVG width and height can be rounded independently of the viewBox.
+                path.stroke().is_none()
+                    && bounds.left() <= 1.0
+                    && bounds.right() >= size.width() - 1.0
+                    && bounds.top() <= 1.0
+                    && bounds.bottom() >= size.height() - 1.0
+            });
+            let (left, right) = children[usize::from(skip_background)..]
+                .iter()
+                .map(usvg::Node::abs_stroke_bounding_box)
+                .fold((size.width(), 0.0_f32), |(left, right), bounds| {
+                    (left.min(bounds.left()), right.max(bounds.right()))
+                });
+            let left = left.max(0.0);
+            let right = right.min(size.width());
+            if left < right {
+                let padding = padding.max(0.0);
+                self.horizontal_bounds =
+                    (left - padding).max(0.0)..(right + padding).min(size.width());
+            }
+        }
+
+        /// Return the current width and height in SVG pixels.
         pub fn dimensions(&self) -> (f32, f32) {
-            (self.0.size().width(), self.0.size().height())
+            (
+                self.horizontal_bounds.end - self.horizontal_bounds.start,
+                self.tree.size().height(),
+            )
         }
 
         /// Render a viewport in scaled image coordinates.
@@ -238,9 +310,11 @@ mod implementation {
             size: PixelSize,
         ) -> Option<image::DynamicImage> {
             let mut pixmap = Pixmap::new(size.x, size.y)?;
-            let transform = Transform::from_scale(scale, scale)
-                .post_translate(-(origin.x as f32), -(origin.y as f32));
-            resvg::render(&self.0, transform, &mut pixmap.as_mut());
+            let transform = Transform::from_scale(scale, scale).post_translate(
+                -(origin.x as f32) - self.horizontal_bounds.start * scale,
+                -(origin.y as f32),
+            );
+            resvg::render(&self.tree, transform, &mut pixmap.as_mut());
             let rgba = pixmap
                 .pixels()
                 .iter()

@@ -149,8 +149,9 @@ impl Document {
         if !document.is_directory && mdcat::graphviz::is_dot_path(&document.path) {
             let svg = mdcat::graphviz::render_svg(&document.source)
                 .with_context(|| format!("Failed to lay out {}", document.path.display()))?;
-            let image = pulldown_cmark_mdcat::resources::SvgImage::from_data(svg.as_bytes())
+            let mut image = pulldown_cmark_mdcat::resources::SvgImage::from_data(svg.as_bytes())
                 .with_context(|| format!("Failed to load diagram {}", document.path.display()))?;
+            image.trim_horizontal_margins("graph0", 4.0);
             document.image = Some(crate::image_view::ImageSource::Svg(image));
         }
         Ok(document)
