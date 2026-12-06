@@ -1272,6 +1272,22 @@ pub fn run(
             }
             let is_mouse = matches!(event, Event::Mouse(_));
             match event {
+                Event::Paste(value) if grep_input.is_some() => {
+                    if grep_input.as_mut().unwrap().paste(&value) {
+                        grep_deadline =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+                    }
+                }
+                Event::Paste(value) if search.open => {
+                    if search.paste(&value) {
+                        if let Some(line) = search.input_changed(&text) {
+                            scroll = line.min(max_scroll);
+                            if let Some(json) = document.json.as_mut() {
+                                json.select_row(line);
+                            }
+                        }
+                    }
+                }
                 Event::Paste(path) => {
                     let path = path.trim_end_matches(['\r', '\n']);
                     if !path.is_empty() {
@@ -1638,8 +1654,7 @@ pub fn run(
                         _ => {}
                     }
                     if search.open && search.input != old_input {
-                        search.query.clone_from(&search.input);
-                        if let Some(line) = search.schedule(&text) {
+                        if let Some(line) = search.input_changed(&text) {
                             scroll = line.min(max_scroll);
                             if let Some(json) = document.json.as_mut() {
                                 json.select_row(line);
@@ -1684,7 +1699,7 @@ pub fn run(
                         && !key
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && matches!(
+                        && (matches!(
                             key.code,
                             KeyCode::Up
                                 | KeyCode::Down
@@ -2755,6 +2770,32 @@ struct Search {
 }
 
 impl Search {
+    fn paste(&mut self, value: &str) -> bool {
+        // The prompt is a single line. Keep spaces within the paste and ignore
+        // trailing line endings copied from a terminal or editor.
+        let value: String = value
+            .trim_end_matches(['\r', '\n'])
+            .replace("\r\n", "\n")
+            .chars()
+            .filter_map(|ch| match ch {
+                '\r' | '\n' | '\t' => Some(' '),
+                ch if !ch.is_control() => Some(ch),
+                _ => None,
+            })
+            .collect();
+        if value.is_empty() {
+            return false;
+        }
+        self.input.insert_str(self.cursor, &value);
+        self.cursor += value.len();
+        true
+    }
+
+    fn input_changed(&mut self, text: &Text<'_>) -> Option<usize> {
+        self.query.clone_from(&self.input);
+        self.schedule(text)
+    }
+
     fn schedule(&mut self, text: &Text<'_>) -> Option<usize> {
         let length = self.query.chars().count();
         if (1..3).contains(&length) {
@@ -5722,6 +5763,24 @@ mod tests {
         search.cursor = search.input.len();
         let (footer, cursor) = search.footer(20);
         assert_eq!(footer.chars().nth(cursor), Some(' '));
+    }
+
+    #[test]
+    fn search_paste_inserts_unicode_at_the_cursor_and_updates_matches() {
+        let mut search = Search {
+            input: "first最後".into(),
+            cursor: "first".len(),
+            ..Default::default()
+        };
+        assert!(search.paste("東\r\n京\t駅\r\n"));
+        assert_eq!(search.input, "first東 京 駅最後");
+        assert_eq!(&search.input[search.cursor..], "最後");
+        assert!(!search.paste("\r\n"));
+        let text = Text::from(vec![
+            Line::raw("unrelated"),
+            Line::raw(search.input.clone()),
+        ]);
+        assert_eq!(search.input_changed(&text), Some(1));
     }
 
     #[test]
