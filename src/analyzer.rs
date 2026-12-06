@@ -23,6 +23,7 @@ use ratatui::{
         ScrollbarOrientation, ScrollbarState,
     },
 };
+use ratatui_image::picker::{cap_parser::QueryStdioOptions, Picker};
 
 fn stop_terminal_reporting() -> std::io::Result<()> {
     let disabled = execute!(
@@ -213,7 +214,8 @@ pub fn run(
         let mut grep_input: Option<Search> = None;
         let mut grep_snapshot = None;
         let mut grep_deadline: Option<std::time::Instant> = None;
-        let mut image_picker: Option<ratatui_image::picker::Picker> = None;
+        let mut raster_picker = None;
+        let mut svg_picker = None;
         let mut image_state: Option<crate::image_view::ImageView> = None;
         let mut pending_event = None;
 
@@ -272,21 +274,35 @@ pub fn run(
                 .max(1);
             let table_width = width;
             let height = usize::from(area.height.saturating_sub(2));
-            let image_height = if let Some(image) = &document.image {
+            let (image_height, image_picker) = if let Some(image) = &document.image {
+                // Diagram frames compress well. Keep the regular picker for photographs,
+                // where deflating each viewport can cost more than sending it directly.
+                let kitty_compression = matches!(image, crate::image_view::ImageSource::Svg(_));
+                let picker = if kitty_compression {
+                    &mut svg_picker
+                } else {
+                    &mut raster_picker
+                };
+                let picker = picker.get_or_insert_with(|| {
+                    Picker::from_query_stdio_with_options(QueryStdioOptions {
+                        kitty_compression,
+                        ..Default::default()
+                    })
+                    .unwrap_or_else(|_| Picker::halfblocks())
+                });
                 if image_state
                     .as_ref()
                     .is_none_or(|view| view.path != document.path)
                 {
                     image_state = Some(crate::image_view::ImageView::new(document.path.clone()));
                 }
-                let picker = image_picker.get_or_insert_with(|| {
-                    pulldown_cmark_mdcat::ratatui::detect_image_picker()
-                        .unwrap_or_else(|_| ratatui_image::picker::Picker::halfblocks())
-                });
-                Some(image_state.as_mut().unwrap().layout(image, picker, area))
+                (
+                    Some(image_state.as_mut().unwrap().layout(image, picker, area)),
+                    Some(&*picker),
+                )
             } else {
                 image_state = None;
-                None
+                (None, None)
             };
             if let Some(view) = document.directory_view.as_mut() {
                 if view.height != height {
@@ -818,7 +834,7 @@ pub fn run(
                 draw_scope_hint(frame, area, scroll, hovered_scope, no_colour);
 
                 if let (Some(view), Some(picker), Some(source)) =
-                    (image_state.as_mut(), image_picker.as_ref(), document.image.as_ref())
+                    (image_state.as_mut(), image_picker, document.image.as_ref())
                 {
                     view.draw(frame, source, picker, area, scroll);
                 }
@@ -1990,7 +2006,7 @@ pub fn run(
                         }
                     }
                     KeyCode::Left | KeyCode::Right
-                        if image_state.as_mut().zip(image_picker.as_ref()).is_some_and(
+                        if image_state.as_mut().zip(image_picker).is_some_and(
                             |(view, picker)| view.pan(picker, key.code == KeyCode::Right),
                         ) => {}
                     KeyCode::Backspace | KeyCode::Left => go_back = true,
