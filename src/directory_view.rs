@@ -9,7 +9,7 @@ use ratatui::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -197,11 +197,14 @@ impl DirectoryView {
         self.last_poll = std::time::Instant::now();
         let selected = self.selected_path().map(Path::to_owned);
         let scroll = self.preview_scroll;
+        let previous_changes = self.changes.clone();
+        let previous_entries = self.entries.clone();
         self.read_changes()?;
         if let Some(query) = self.grep_query.clone() {
             self.run_grep(&query)?;
         }
         self.rebuild()?;
+        self.mark_updates(&previous_changes, &previous_entries);
         self.load_preview()?;
         if self.selected_path() == selected.as_deref() {
             self.preview_scroll = scroll;
@@ -254,9 +257,12 @@ impl DirectoryView {
         self.pending_refresh = None;
         self.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(2);
     }
+    pub fn has_recent_updates(&self) -> bool {
+        !self.recent.is_empty()
+    }
     pub fn poll_refresh(&mut self) -> Result<bool> {
         let expired = self.expire_markers(std::time::Instant::now());
-        if self.grep_query.is_some() {
+        if self.marker_focused && self.grep_query.is_some() {
             self.pending_refresh = None;
             self.last_poll = std::time::Instant::now();
             return Ok(expired);
@@ -283,29 +289,12 @@ impl DirectoryView {
                         || self.patch != next.patch
                         || text_changed;
                     if changed {
-                        for (path, change) in &next.changes {
-                            if self.changes.get(path) != Some(change) {
-                                self.recent.insert(
-                                    path.clone(),
-                                    Cell::new(Marker::new(std::time::Instant::now())),
-                                );
-                            }
-                        }
-                        for entry in &next.entries {
-                            if !entry.directory
-                                && !self.entries.iter().any(|old| old.path == entry.path)
-                            {
-                                self.recent.insert(
-                                    entry.path.clone(),
-                                    Cell::new(Marker::new(std::time::Instant::now())),
-                                );
-                            }
-                        }
                         if self.selected_path() != next.selected_path() {
                             self.preview_scroll = 0;
                         }
-                        self.changes = next.changes;
-                        self.entries = next.entries;
+                        let previous_changes = std::mem::replace(&mut self.changes, next.changes);
+                        let previous_entries = std::mem::replace(&mut self.entries, next.entries);
+                        self.mark_updates(&previous_changes, &previous_entries);
                         self.cursor = next.cursor;
                         if !matches!(next.preview, Preview::Unchanged) {
                             self.text_selection = Default::default();
@@ -367,11 +356,15 @@ impl DirectoryView {
                     let old_head = snapshot.head.clone();
                     let old_entries = snapshot.entries.clone();
                     snapshot.read_changes()?;
-                    snapshot.rebuild()?;
-                    if old_changes == snapshot.changes
-                        && old_head == snapshot.head
-                        && old_entries == snapshot.entries
-                        && snapshot.preview_stamp == snapshot.selected_stamp()
+                    if snapshot.grep_query.is_none() {
+                        snapshot.rebuild()?;
+                    }
+                    // A covered view reloads its preview when it returns to the foreground.
+                    if !snapshot.marker_focused
+                        || old_changes == snapshot.changes
+                            && old_head == snapshot.head
+                            && old_entries == snapshot.entries
+                            && snapshot.preview_stamp == snapshot.selected_stamp()
                     {
                         snapshot.preview = Preview::Unchanged;
                     } else {
@@ -384,6 +377,31 @@ impl DirectoryView {
             });
         }
         Ok(expired)
+    }
+    fn mark_updates(
+        &mut self,
+        previous_changes: &BTreeMap<PathBuf, Change>,
+        previous_entries: &[Entry],
+    ) {
+        let now = std::time::Instant::now();
+        for (path, change) in &self.changes {
+            if previous_changes.get(path) != Some(change) {
+                self.recent
+                    .insert(path.clone(), Cell::new(Marker::new(now)));
+            }
+        }
+        if self.entries != previous_entries {
+            let previous_paths = previous_entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<HashSet<_>>();
+            for entry in &self.entries {
+                if !entry.directory && !previous_paths.contains(&entry.path) {
+                    self.recent
+                        .insert(entry.path.clone(), Cell::new(Marker::new(now)));
+                }
+            }
+        }
     }
     fn expire_markers(&mut self, now: std::time::Instant) -> bool {
         let mut changed = false;
@@ -1947,6 +1965,35 @@ mod tests {
         assert!(view.entries.is_empty());
         assert_eq!(view.preview_scroll, 0);
     }
+
+    #[test]
+    fn covered_directory_marks_updates_and_catches_up_on_return() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let root = dir.path();
+        let mut view = DirectoryView::load(root).unwrap();
+        select(&mut view, "example.txt");
+        let edited = view.directory.join("example.txt");
+        let added = view.directory.join("new.txt");
+        view.set_marker_focus(false);
+
+        std::fs::write(&edited, "edited while covered\n").unwrap();
+        assert!(background_refresh(&mut view));
+        assert!(view.has_recent_updates());
+        assert!(!view.recent[&edited].get().visible);
+        assert!(
+            view.patch.is_empty(),
+            "the covered preview should stay idle"
+        );
+
+        std::fs::write(&added, "added just before returning\n").unwrap();
+        view.set_marker_focus(true);
+        view.refresh().unwrap();
+        assert!(view.recent.contains_key(&edited));
+        assert!(view.recent.contains_key(&added));
+        assert!(view.patch.contains("+edited while covered"));
+        assert_eq!(view.selected_path(), Some(edited.as_path()));
+    }
+
     #[test]
     fn explicit_all_mode_includes_clean_files_and_survives_refresh() {
         let (dir, _) = crate::git_links::tests::repository();

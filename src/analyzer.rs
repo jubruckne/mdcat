@@ -102,6 +102,49 @@ fn scroll_document(
     }
 }
 
+fn refresh_directories_on_focus(
+    document: &mut crate::navigation::Document,
+    history: &mut [(crate::navigation::Document, usize, Option<String>)],
+) {
+    if let Some(view) = document.directory_view.as_mut() {
+        view.set_marker_focus(true);
+        view.refresh_on_focus();
+    }
+    for (parent, _, _) in history {
+        if let Some(view) = parent.directory_view.as_mut() {
+            view.refresh_on_focus();
+        }
+    }
+}
+
+fn poll_parent_directories(
+    history: &mut [(crate::navigation::Document, usize, Option<String>)],
+) -> bool {
+    let mut changed = false;
+    for (parent, _, _) in history {
+        if let Some(view) = parent.directory_view.as_mut() {
+            match view.poll_refresh() {
+                Ok(updated) => changed |= updated,
+                Err(error) => {
+                    tracing::warn!(path = %parent.path.display(), %error, "Parent directory refresh failed")
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn parent_directory_timeout(
+    history: &[(crate::navigation::Document, usize, Option<String>)],
+) -> std::time::Duration {
+    history
+        .iter()
+        .filter_map(|(parent, _, _)| parent.directory_view.as_ref())
+        .map(crate::directory_view::DirectoryView::poll_timeout)
+        .min()
+        .unwrap_or(std::time::Duration::MAX)
+}
+
 fn apply_grep(
     view: Option<&mut crate::directory_view::DirectoryView>,
     snapshot: Option<&crate::directory_view::GrepSnapshot>,
@@ -245,10 +288,7 @@ pub fn run(
                 }
                 if matches!(event, Event::FocusGained) {
                     focused = true;
-                    if let Some(view) = document.directory_view.as_mut() {
-                        view.set_marker_focus(true);
-                        view.refresh_on_focus();
-                    }
+                    refresh_directories_on_focus(&mut document, &mut history);
                 }
             }
             query.poll();
@@ -264,6 +304,7 @@ pub fn run(
                     Err(error) => status = format!(" {error:#} "),
                 }
             }
+            poll_parent_directories(&mut history);
             if let Some((started, message)) = &zero_match_notice {
                 if status != *message {
                     zero_match_notice = None;
@@ -853,23 +894,22 @@ pub fn run(
                 });
             terminal.draw(|frame| {
                 // Each fixed child covers its parent's body, leaving its title bar visible.
-                for (index, (_, position, _)) in history.iter().skip(first_parent).enumerate() {
+                for (index, (parent, position, _)) in history.iter().skip(first_parent).enumerate() {
                     let parent_area = ratatui::layout::Rect::new(
                         bounds.x,
                         bounds.y + index as u16,
                         bounds.width,
                         bounds.height - index as u16,
                     );
-                    frame.render_widget(
-                        document_block(
-                            &titles[first_parent + index],
-                            *position + 1,
-                            0,
-                            no_colour,
-                            false,
-                        ),
-                        parent_area,
-                    );
+                    let title = &titles[first_parent + index];
+                    let mut block = document_block(title, *position + 1, 0, no_colour, false);
+                    if parent.directory_view.as_ref().is_some_and(|view| view.has_recent_updates())
+                        && Line::raw(title.as_str()).width() + 6 < usize::from(parent_area.width)
+                    {
+                        let style = if no_colour { Style::default() } else { Style::default().fg(Color::Yellow) };
+                        block = block.title_top(Line::styled(" ⦁ ", style).right_aligned());
+                    }
+                    frame.render_widget(block, parent_area);
                 }
                 frame.render_widget(Clear, area);
                 // Slice with usize so documents beyond 65,535 lines remain navigable.
@@ -1205,8 +1245,8 @@ pub fn run(
             let mut poll_timeout = std::time::Duration::from_millis(refresh_ms);
             if refresh_ms == 100 && !query.open && !response.visible && link_picker.is_none() {
                 if let Some(view) = document.directory_view.as_ref() {
-                    poll_timeout =
-                        view.selection_poll_timeout(view.poll_timeout(), std::time::Instant::now());
+                    let timeout = view.poll_timeout().min(parent_directory_timeout(&history));
+                    poll_timeout = view.selection_poll_timeout(timeout, std::time::Instant::now());
                 }
             }
             if !query.open && !response.visible && link_picker.is_none() {
@@ -1251,11 +1291,16 @@ pub fn run(
                     break false;
                 };
                 match view.poll_refresh() {
-                    Ok(true) => {
-                        rendered_width = None;
-                        break false;
+                    Ok(changed) => {
+                        let parent_changed = poll_parent_directories(&mut history);
+                        if changed {
+                            rendered_width = None;
+                        }
+                        if changed || parent_changed {
+                            break false;
+                        }
+                        poll_timeout = view.poll_timeout().min(parent_directory_timeout(&history));
                     }
-                    Ok(false) => poll_timeout = view.poll_timeout(),
                     Err(error) => {
                         status = format!(" {error:#} ");
                         break false;
@@ -1437,10 +1482,7 @@ pub fn run(
                     focused = false;
                 }
                 Event::FocusGained => {
-                    if let Some(view) = document.directory_view.as_mut() {
-                        view.set_marker_focus(true);
-                        view.refresh_on_focus();
-                    }
+                    refresh_directories_on_focus(&mut document, &mut history);
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release && link_picker.is_some() => {
                     let picker = link_picker.as_mut().unwrap();
