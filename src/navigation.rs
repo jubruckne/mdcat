@@ -12,6 +12,7 @@ pub struct Document {
     pub source: String,
     pub input: String,
     unformatted_input: Option<String>,
+    literal_source: bool,
     pub environment: Environment,
     pub language: Option<String>,
     pub json: Option<crate::json_view::JsonView>,
@@ -206,6 +207,7 @@ impl Document {
                 source: String::new(),
                 input: String::new(),
                 unformatted_input: None,
+                literal_source: false,
                 blame: None,
                 file_history: None,
                 tensor: None,
@@ -378,6 +380,7 @@ impl Document {
         };
         Ok(Self {
             unformatted_input,
+            literal_source: false,
             blame: None,
             file_history: None,
             tensor: None,
@@ -475,6 +478,7 @@ impl Document {
         let directory_view = crate::directory_view::DirectoryView::load(&path).ok();
         Ok(Self {
             unformatted_input: None,
+            literal_source: false,
             blame: None,
             file_history: None,
             tensor: None,
@@ -591,6 +595,7 @@ impl Document {
             source: self.source.clone(),
             input: self.source.clone(),
             unformatted_input: None,
+            literal_source: false,
             environment: self.environment.clone(),
             language: Some(self.language.clone().unwrap_or_else(|| "md".into())),
             json: None,
@@ -706,6 +711,7 @@ impl Document {
             title: crate::git_links::commit_title(&source),
             input: source.clone(),
             unformatted_input: None,
+            literal_source: false,
             blame: None,
             file_history: None,
             tensor: None,
@@ -773,6 +779,7 @@ impl Document {
     }
 
     pub fn show_source(&mut self, options: mdcat::RenderOptions) {
+        self.literal_source = true;
         self.json = None;
         self.diff = None;
         if self.language.is_none() {
@@ -782,6 +789,44 @@ impl Document {
                 |width| expand_tabs(&self.source, width).into_owned(),
             );
         }
+    }
+
+    pub(crate) fn shows_working_tree_status(&self) -> bool {
+        self.file_changes.is_some()
+            && self.language.as_deref() != Some("mermaid")
+            && self.diff.is_none()
+            && self.blame.is_none()
+            && self.file_history.is_none()
+            && self.tensor.is_none()
+            && self.image.is_none()
+    }
+
+    pub(crate) fn reload_changed_file(
+        &self,
+        options: mdcat::RenderOptions,
+    ) -> Result<Option<Self>> {
+        if !self.shows_working_tree_status()
+            || !self
+                .file_changes
+                .as_ref()
+                .is_some_and(|file| file.changed_on_disk(&self.path))
+        {
+            return Ok(None);
+        }
+        let mut next = if self.literal_source {
+            let mut next = Self::load_file(self.path.clone(), options)?;
+            next.show_source(options);
+            next
+        } else {
+            Self::load(self.path.clone(), options)?
+        };
+        if self.is_formatted() != next.is_formatted() && next.can_format() {
+            let _ = next.toggle_formatting();
+        }
+        if let (Some(previous), Some(reloaded)) = (&self.json, &mut next.json) {
+            reloaded.select_row(previous.cursor);
+        }
+        Ok(Some(next))
     }
 
     pub fn can_format(&self) -> bool {
@@ -1248,6 +1293,27 @@ mod tests {
         assert!(Document::load(path.clone(), Default::default()).is_err());
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
         assert!(Document::load(path, Default::default()).is_err());
+    }
+
+    #[test]
+    fn reloading_a_changed_json_file_preserves_its_source_view() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let path = dir.path().join("example.json");
+        let options = mdcat::RenderOptions::default();
+        std::fs::write(&path, "{\"a\": 1}\n").unwrap();
+        let mut document = Document::load(path.clone(), options).unwrap();
+        assert!(document.json.is_some());
+        document.show_source(options);
+        assert!(document.reload_changed_file(options).unwrap().is_none());
+
+        let source = "{\"a\": 1234}\n";
+        std::fs::write(&path, source).unwrap();
+        let document = document.reload_changed_file(options).unwrap().unwrap();
+        assert_eq!(document.source, source);
+        assert_eq!(document.input, source);
+        assert!(document.json.is_none());
+        assert!(document.shows_working_tree_status());
+        assert!(document.reload_changed_file(options).unwrap().is_none());
     }
 
     #[test]

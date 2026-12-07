@@ -2,13 +2,14 @@
 
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use anyhow::{Context, Result};
 
-pub(crate) fn git(root: &Path, args: &[&str], paths: &[PathBuf]) -> Result<Vec<u8>> {
+pub(crate) fn git(root: &Path, args: &[impl AsRef<OsStr>], paths: &[PathBuf]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .args(["--no-pager", "--literal-pathspecs", "-C"])
         .arg(root)

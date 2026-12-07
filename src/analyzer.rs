@@ -229,10 +229,11 @@ pub fn run(
         )?;
         let mut text = Text::default();
         let mut file_changes_worker = crate::file_changes::Worker::default();
+        let mut next_file_check = std::time::Instant::now();
         let mut highlighted_changes = None;
         let mut rendered_source_rows = Vec::new();
         let mut displayed_row_order = Vec::new();
-        let show_file_changes = !no_colour && !crossterm::style::Colored::ansi_color_disabled();
+        let colour_file_changes = !no_colour && !crossterm::style::Colored::ansi_color_disabled();
         let mut table_bounds = Vec::new();
         let mut table_rows = Vec::new();
         let mut markdown_table_bounds = Vec::new();
@@ -288,6 +289,7 @@ pub fn run(
                 }
                 if matches!(event, Event::FocusGained) {
                     focused = true;
+                    next_file_check = std::time::Instant::now();
                     refresh_directories_on_focus(&mut document, &mut history);
                 }
             }
@@ -305,6 +307,20 @@ pub fn run(
                 }
             }
             poll_parent_directories(&mut history);
+            let now = std::time::Instant::now();
+            if now >= next_file_check && !selection.dragging && !dragging_scrollbar {
+                next_file_check = now + std::time::Duration::from_secs(2);
+                match document.reload_changed_file(options) {
+                    Ok(Some(reloaded)) => {
+                        document = reloaded;
+                        rendered_width = None;
+                        selected = None;
+                        link_picker = None;
+                    }
+                    Ok(None) => (),
+                    Err(error) => status = format!(" Failed to reload: {error:#} "),
+                }
+            }
             if let Some((started, message)) = &zero_match_notice {
                 if status != *message {
                     zero_match_notice = None;
@@ -472,7 +488,8 @@ pub fn run(
                     &mut table_bounds,
                     &mut table_rows,
                     &table_sorts,
-                    (show_file_changes && document.file_changes.is_some())
+                    document
+                        .shows_working_tree_status()
                         .then_some(&mut rendered_source_rows),
                 )?;
                 markdown_table_bounds = table_bounds
@@ -491,10 +508,7 @@ pub fn run(
                     .cloned()
                     .collect();
                 displayed_row_order.clear();
-                if show_file_changes
-                    && document.file_changes.is_some()
-                    && !text_table_sorts.is_empty()
-                {
+                if document.shows_working_tree_status() && !text_table_sorts.is_empty() {
                     displayed_row_order.extend(0..text.lines.len());
                 }
                 crate::table_chart::sort_text_tables(
@@ -740,40 +754,27 @@ pub fn run(
             } else {
                 scroll
             };
-            let show_working_tree_status = document.language.as_deref() != Some("mermaid")
-                && document.diff.is_none()
-                && document.blame.is_none()
-                && document.file_history.is_none()
-                && document.tensor.is_none()
-                && document.image.is_none();
+            let show_working_tree_status = document.shows_working_tree_status();
             if show_working_tree_status && highlighted_changes.is_none() {
+                let formatted = document.is_formatted();
                 if let Some(changes) = &mut document.file_changes {
-                    file_changes_worker.poll(changes);
+                    file_changes_worker.poll(changes, formatted.then_some(document.input.as_str()));
                 }
-                if let Some(changes) = document
+                if let Some((changes, lines)) = document
                     .file_changes
                     .as_ref()
                     .and_then(crate::file_changes::FileChanges::changes)
+                    .and_then(|changes| Some((changes, changes.display_lines(formatted)?)))
                 {
-                    let rows = if !show_file_changes {
-                        Vec::new()
-                    } else if document.json.is_some() {
+                    let rows = if document.json.is_some() {
                         crate::file_changes::project(
                             &changes.bytes,
                             rendered_source_rows.iter().cloned(),
                         )
                     } else if document.language.is_some() {
-                        crate::file_changes::rendered_rows(
-                            &changes.lines,
-                            &document.source,
-                            &document.input,
-                            document.is_formatted(),
-                        )
+                        lines.to_vec()
                     } else {
-                        crate::file_changes::project(
-                            &changes.lines,
-                            rendered_source_rows.iter().cloned(),
-                        )
+                        crate::file_changes::project(lines, rendered_source_rows.iter().cloned())
                     };
                     highlighted_changes =
                         Some(if displayed_row_order.is_empty() || rows.is_empty() {
@@ -933,7 +934,7 @@ pub fn run(
                 if show_working_tree_status {
                     if let Some(summary) = document.file_changes.as_ref()
                         .and_then(crate::file_changes::FileChanges::changes)
-                        .and_then(|changes| file_change_title(changes, show_file_changes, settings.theme.is_dark))
+                        .and_then(|changes| file_change_title(changes, colour_file_changes, settings.theme.is_dark))
                         .filter(|summary| summary.width() + Line::raw(title.as_str()).width() + 4 < usize::from(area.width))
                     {
                         block = block.title_top(summary);
@@ -951,7 +952,7 @@ pub fn run(
 
                 draw_scope_hint(frame, area, scroll, hovered_scope, no_colour);
                 if let Some(rows) = &highlighted_changes {
-                    draw_file_changes(frame, table_body_area, table_body_scroll, rows, settings.theme.is_dark);
+                    draw_file_changes(frame, table_body_area, table_body_scroll, rows, colour_file_changes, settings.theme.is_dark);
                 }
 
                 if let (Some(view), Some(picker), Some(source)) =
@@ -1046,7 +1047,7 @@ pub fn run(
                     frame.render_widget(Paragraph::new(Text::from(text.lines[first..first + lines].to_vec())), rect);
                     if let Some(rows) = &highlighted_changes {
                         let header = ratatui::layout::Rect::new(area.x, area.y, area.width, lines as u16 + 2);
-                        draw_file_changes(frame, header, first, rows, settings.theme.is_dark);
+                        draw_file_changes(frame, header, first, rows, colour_file_changes, settings.theme.is_dark);
                     }
                     if hover_allowed {
                         if let Some(mouse) = mouse_position {
@@ -1183,7 +1184,7 @@ pub fn run(
                             Style::default().fg(Color::Rgb(180, 180, 180))
                         });
                     frame.render_stateful_widget(scrollbar, track, &mut state);
-                    if let Some(rows) = highlighted_changes.as_deref() {
+                    if let Some(rows) = highlighted_changes.as_deref().filter(|_| colour_file_changes) {
                         draw_scrollbar_changes(frame, track, content_height, rows, settings.theme.is_dark);
                     }
                 }
@@ -1482,6 +1483,7 @@ pub fn run(
                     focused = false;
                 }
                 Event::FocusGained => {
+                    next_file_check = std::time::Instant::now();
                     refresh_directories_on_focus(&mut document, &mut history);
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release && link_picker.is_some() => {
@@ -4261,14 +4263,19 @@ fn draw_file_changes(
     area: ratatui::layout::Rect,
     scroll: usize,
     rows: &[std::ops::Range<usize>],
+    colour: bool,
     dark: bool,
 ) {
     if area.width < 3 || area.height < 3 {
         return;
     }
-    let style = Style {
-        fg: crate::diff_view::after_style(dark).fg,
-        ..Style::default()
+    let style = if colour {
+        Style {
+            fg: crate::diff_view::after_style(dark).fg,
+            ..Style::default()
+        }
+    } else {
+        Style::default()
     };
     let end = scroll + usize::from(area.height.saturating_sub(2));
     let first = rows.partition_point(|range| range.end <= scroll);
@@ -5730,7 +5737,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
         let area = Rect::new(2, 1, 16, 5);
         let syntax = Style::default().fg(Color::Blue).bg(Color::Yellow);
-        for dark in [true, false] {
+        for (colour, dark) in [(true, true), (true, false), (false, true)] {
             terminal
                 .draw(|frame| {
                     frame.render_widget(
@@ -5738,7 +5745,7 @@ mod tests {
                             .block(document_block("file", 1, 3, false, true)),
                         area,
                     );
-                    draw_file_changes(frame, area, 1, &[0..2, 3..5, 6..9], dark);
+                    draw_file_changes(frame, area, 1, &[0..2, 3..5, 6..9], colour, dark);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
@@ -5747,7 +5754,11 @@ mod tests {
                 assert_eq!(buffer[(3, y)].symbol(), "▌");
                 assert_eq!(
                     buffer[(3, y)].fg,
-                    crate::diff_view::after_style(dark).fg.unwrap()
+                    if colour {
+                        crate::diff_view::after_style(dark).fg.unwrap()
+                    } else {
+                        Color::Reset
+                    }
                 );
                 assert_eq!(buffer[(3, y)].bg, Color::Reset);
                 assert_eq!(buffer[(4, y)].symbol(), "c");

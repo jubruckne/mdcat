@@ -1,11 +1,12 @@
 //! Working-tree line changes for an open source file.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, Metadata},
     ops::Range,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{diff_view::changed_hunk, git_directory::git};
@@ -176,6 +177,11 @@ impl FileChanges {
     pub(crate) fn changes(&self) -> Option<&Changes> {
         self.changes.as_ref()
     }
+
+    pub(crate) fn changed_on_disk(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && !self.snapshot.matches_metadata(&metadata))
+    }
 }
 
 #[derive(Default)]
@@ -184,6 +190,17 @@ pub(crate) struct Changes {
     pub(crate) bytes: Vec<Range<usize>>,
     pub(crate) added: usize,
     pub(crate) removed: usize,
+    formatted_lines: Option<Vec<Range<usize>>>,
+}
+
+impl Changes {
+    pub(crate) fn display_lines(&self, formatted: bool) -> Option<&[Range<usize>]> {
+        if formatted && !self.lines.is_empty() {
+            self.formatted_lines.as_deref()
+        } else {
+            Some(&self.lines)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -194,8 +211,9 @@ pub(crate) struct Worker {
 impl Worker {
     /// Only run one Git job at a time. If the user navigates away while it is
     /// running, the next poll schedules the current file instead of queuing it.
-    pub(crate) fn poll(&mut self, file: &mut FileChanges) {
-        if file.changes.is_some() {
+    pub(crate) fn poll(&mut self, file: &mut FileChanges, formatted: Option<&str>) {
+        let ready = |changes: &Changes| changes.display_lines(formatted.is_some()).is_some();
+        if file.changes.as_ref().is_some_and(ready) {
             return;
         }
         if let Some(pending) = &self.pending {
@@ -206,18 +224,24 @@ impl Worker {
             self.pending = None;
             if let Ok((snapshot, changes)) = result {
                 if snapshot == file.snapshot {
+                    let done = ready(&changes);
                     file.changes = Some(changes);
-                    return;
+                    if done {
+                        return;
+                    }
                 }
             }
         }
 
         let snapshot = file.snapshot.clone();
+        let formatted = formatted.map(str::to_owned);
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new().name("mdcat-file-changes".into());
         if worker
             .spawn(move || {
-                let changes = snapshot.read_changes().unwrap_or_default();
+                let changes = snapshot
+                    .read_changes(formatted.as_deref())
+                    .unwrap_or_default();
                 let _ = sender.send((snapshot, changes));
             })
             .is_ok()
@@ -231,14 +255,47 @@ impl Worker {
 
 impl Snapshot {
     fn matches(&self, path: &Path) -> bool {
-        fs::symlink_metadata(path).is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata.len() == self.len
-                && metadata.modified().is_ok_and(|time| time == self.modified)
-        })
+        fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && self.matches_metadata(&metadata))
     }
 
-    fn read_changes(&self) -> Option<Changes> {
+    fn matches_metadata(&self, metadata: &Metadata) -> bool {
+        metadata.len() == self.len && metadata.modified().is_ok_and(|time| time == self.modified)
+    }
+
+    fn formatted_rows(
+        &self,
+        changes: &Changes,
+        input: &str,
+        head: &str,
+    ) -> Option<Vec<Range<usize>>> {
+        let path = self.root.join(&self.relative);
+        let source = fs::read_to_string(&path).ok()?;
+        Some(
+            if let Some(rows) = project_formatted_lines(&changes.lines, &source, input) {
+                rows
+            } else if changes.removed == 0 && changes.added == source.lines().count() {
+                formatted_diff_rows("", input)
+            } else {
+                // Sorting includes and rewriting tokens can break source order. Run the
+                // same formatter on the Git baseline so formatter edits cancel out.
+                let mut reference = OsString::from(head);
+                reference.push(":./");
+                reference.push(&self.relative);
+                let original = git(
+                    &self.root,
+                    &[OsStr::new("cat-file"), OsStr::new("blob"), &reference],
+                    &[],
+                )
+                .ok()?;
+                let original = std::str::from_utf8(&original).ok()?;
+                let baseline = crate::code_format::format(original).ok()?;
+                formatted_diff_rows(&baseline, input)
+            },
+        )
+    }
+
+    fn read_changes(&self, formatted: Option<&str>) -> Option<Changes> {
         let path = self.root.join(&self.relative);
         if !self.matches(&path) {
             return None;
@@ -262,8 +319,11 @@ impl Snapshot {
         let untracked = records().any(|entry| entry.starts_with(b"? "));
         let tracked_changes =
             records().any(|entry| entry.starts_with(b"1 ") || entry.starts_with(b"u "));
-        let initial_commit = records().any(|entry| entry == b"# branch.oid (initial)");
-        let changes = if untracked || (initial_commit && tracked_changes) {
+        let head = records()
+            .find_map(|entry| entry.strip_prefix(b"# branch.oid "))
+            .and_then(|oid| std::str::from_utf8(oid).ok())
+            .unwrap_or("HEAD");
+        let mut changes = if untracked || (head == "(initial)" && tracked_changes) {
             let source = fs::read_to_string(&path).ok()?;
             let added = source.lines().count();
             Changes {
@@ -289,7 +349,7 @@ impl Snapshot {
                     "--word-diff=none",
                     "--output-indicator-new=+",
                     "--output-indicator-old=-",
-                    "HEAD",
+                    head,
                 ],
                 paths,
             )
@@ -303,6 +363,12 @@ impl Snapshot {
         } else {
             Changes::default()
         };
+        if let Some(input) = formatted.filter(|_| !changes.lines.is_empty()) {
+            changes.formatted_lines = Some(
+                self.formatted_rows(&changes, input, head)
+                    .unwrap_or_default(),
+            );
+        }
         self.matches(&path).then_some(changes)
     }
 }
@@ -310,7 +376,7 @@ impl Snapshot {
 fn patch_changes(patch: &[u8], source: Option<&str>) -> Changes {
     let mut changes = Changes::default();
     let starts = source.map(line_starts);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    let deadline = Instant::now() + Duration::from_millis(100);
     let mut lines = patch.split(|&byte| byte == b'\n').peekable();
     while let Some(header) = lines.next() {
         let Some((removed, new)) = changed_hunk(header) else {
@@ -402,23 +468,16 @@ fn json_tokens(mut source: &str) -> Vec<&str> {
     tokens
 }
 
-pub(crate) fn rendered_rows(
+fn project_formatted_lines(
     ranges: &[Range<usize>],
     source: &str,
     input: &str,
-    formatted: bool,
-) -> Vec<Range<usize>> {
-    if !formatted {
-        return ranges.to_vec();
-    }
-
+) -> Option<Vec<Range<usize>>> {
     fn content(line: &str) -> impl Iterator<Item = char> + '_ {
         line.chars().filter(|ch| !ch.is_whitespace())
     }
-    // A formatter may reorder includes or alter tokens. In that case the source
-    // positions cannot be projected reliably onto the formatted presentation.
-    if ranges.is_empty() || content(source).ne(content(input)) {
-        return Vec::new();
+    if content(source).ne(content(input)) {
+        return None;
     }
     let ends: Vec<_> = input
         .lines()
@@ -455,7 +514,21 @@ pub(crate) fn rendered_rows(
             projected.push(start_row..end_row);
         }
     }
-    projected
+    Some(projected)
+}
+
+fn formatted_diff_rows(baseline: &str, input: &str) -> Vec<Range<usize>> {
+    similar::TextDiff::configure()
+        .algorithm(similar::Algorithm::Patience)
+        .deadline(Instant::now() + Duration::from_millis(100))
+        .diff_lines(baseline, input)
+        .ops()
+        .iter()
+        .filter_map(|op| {
+            let rows = op.new_range();
+            (op.tag() != similar::DiffTag::Equal && !rows.is_empty()).then_some(rows)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -490,7 +563,7 @@ mod tests {
             FileChanges::new(path, root, &fs::metadata(path).unwrap(), false)
                 .unwrap()
                 .snapshot
-                .read_changes()
+                .read_changes(None)
                 .unwrap()
                 .lines
         };
@@ -516,12 +589,20 @@ mod tests {
         let formatted = "int before;\nvoid f() {\n    g();\n}\nint after;\n";
         let changes = Vec::from([1..2]);
         assert_eq!(
-            rendered_rows(&changes, source, formatted, true),
-            Vec::from([1..4])
+            project_formatted_lines(&changes, source, formatted),
+            Some(Vec::from([1..4]))
         );
-        let reordered = "int after;\nvoid f() {\n    g();\n}\nint before;\n";
-        assert!(rendered_rows(&changes, source, reordered, true).is_empty());
-        assert_eq!(rendered_rows(&changes, source, source, false), changes);
+    }
+
+    #[test]
+    fn formatted_diff_marks_new_includes_and_changed_code_after_reordering() {
+        let source =
+            "#include <z>\n#include <a>\n#include <m>\nint unchanged;\nint f(){return 2;}\n";
+        let baseline = "#include <a>\n#include <z>\nint unchanged;\nint f() {\n    return 1;\n}\n";
+        let input = "#include <a>\n#include <m>\n#include <z>\nint unchanged;\nint f() {\n    return 2;\n}\n";
+        let changes = [2..3, 4..5];
+        assert!(project_formatted_lines(&changes, source, input).is_none());
+        assert_eq!(formatted_diff_rows(baseline, input), [1..2, 5..6]);
     }
 
     #[test]
