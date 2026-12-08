@@ -322,7 +322,7 @@ pub fn run(
         let mut history: Vec<(crate::navigation::Document, usize, Option<String>)> = Vec::new();
         let mut status = String::new();
         let mut zero_match_notice: Option<(std::time::Instant, String)> = None;
-        let mut pending_anchor = initial_line.map(|line| format!("L{line}"));
+        let mut pending_anchor = initial_line.map(|line| (format!("L{line}"), true));
         let mut highlighted_source_line: Option<usize> = None;
         let mut highlighted_row: Option<usize> = None;
         let mut search = Search::default();
@@ -613,7 +613,7 @@ pub fn run(
                         }
                     }
                 }
-                if let Some(anchor) = pending_anchor.take() {
+                if let Some((anchor, highlight_source)) = pending_anchor.take() {
                     if let Some(line) = anchor_line_with_table_width(
                         &document,
                         &anchor,
@@ -623,7 +623,7 @@ pub fn run(
                         table_width,
                     )? {
                         if let Some(source_line) = crate::navigation::source_line(&anchor) {
-                            highlighted_source_line = Some(source_line);
+                            highlighted_source_line = highlight_source.then_some(source_line);
                             scroll = source_line_scroll(line, height);
                             if search.current.is_none() {
                                 search.first_at_or_after(line);
@@ -1250,7 +1250,7 @@ pub fn run(
                     frame.render_stateful_widget(scrollbar, track, &mut state);
                     draw_scrollbar_markers(
                         frame, track, content_height, highlighted_changes.as_ref(),
-                        &search.matches, !no_colour, settings.theme.is_dark,
+                        search.displayed_matches(), !no_colour, settings.theme.is_dark,
                     );
                 }
                 if let Some(definition) = frozen_definition.as_deref() {
@@ -2776,10 +2776,10 @@ pub fn run(
                     pending_anchor = url
                         .fragment()
                         .filter(|fragment| !fragment.is_empty())
-                        .map(str::to_owned);
+                        .map(|fragment| (fragment.to_owned(), find_query.is_none()));
                     if pending_anchor
-                        .as_deref()
-                        .and_then(crate::navigation::source_line)
+                        .as_ref()
+                        .and_then(|(anchor, _)| crate::navigation::source_line(anchor))
                         .is_some()
                     {
                         document.show_source(options);
@@ -2852,7 +2852,7 @@ pub fn run(
                             selected.take(),
                         ));
                         scroll = 0;
-                        pending_anchor = anchor;
+                        pending_anchor = anchor.map(|anchor| (anchor, find_query.is_none()));
                         highlighted_source_line = None;
                         highlighted_row = None;
                         rendered_width = None;
@@ -3599,6 +3599,14 @@ impl Search {
         Some(self.matches[index].0)
     }
 
+    fn displayed_matches(&self) -> &[(usize, usize, usize)] {
+        if self.open {
+            &self.matches
+        } else {
+            &[]
+        }
+    }
+
     fn highlight(
         &self,
         frame: &mut ratatui::Frame<'_>,
@@ -3606,6 +3614,10 @@ impl Search {
         scroll: usize,
         no_colour: bool,
     ) {
+        let matches = self.displayed_matches();
+        if matches.is_empty() {
+            return;
+        }
         let height = usize::from(area.height.saturating_sub(2));
         let width = usize::from(area.width.saturating_sub(4));
         let style = if no_colour {
@@ -3613,8 +3625,8 @@ impl Search {
         } else {
             Style::default().fg(Color::Black).bg(Color::Yellow)
         };
-        let first = self.matches.partition_point(|&(line, _, _)| line < scroll);
-        for &(line, start, end) in self.matches[first..]
+        let first = matches.partition_point(|&(line, _, _)| line < scroll);
+        for &(line, start, end) in matches[first..]
             .iter()
             .take_while(|&&(line, _, _)| line < scroll + height)
         {
@@ -6622,6 +6634,7 @@ mod tests {
             Line::raw("another ALPHA"),
         ]);
         let mut search = Search {
+            open: true,
             query: "alpha".into(),
             ..Default::default()
         };
@@ -6648,6 +6661,18 @@ mod tests {
         assert_eq!(buffer[(11, 1)].bg, Color::Yellow);
         assert_eq!(buffer[(10, 2)].bg, Color::Yellow);
         assert_ne!(buffer[(4, 1)].bg, Color::Yellow);
+
+        search.open = false;
+        assert!(search.displayed_matches().is_empty());
+        terminal
+            .draw(|frame| {
+                frame.render_widget(Paragraph::new(text), Rect::new(2, 1, 26, 3));
+                search.highlight(frame, Rect::new(0, 0, 30, 5), 0, false);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_ne!(buffer[(1, 2)].symbol(), "›");
+        assert_ne!(buffer[(10, 2)].bg, Color::Yellow);
     }
 
     #[test]
