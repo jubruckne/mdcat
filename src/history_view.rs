@@ -1,4 +1,4 @@
-//! Per-file history with a selectable reference and the shared diff renderer.
+//! File and directory history with a selectable reference and the shared diff renderer.
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -21,6 +21,7 @@ struct Entry {
 
 pub struct HistoryView {
     root: PathBuf,
+    pub(crate) directory: bool,
     entries: Vec<Entry>,
     visible: Vec<usize>,
     cursor: usize,
@@ -63,21 +64,20 @@ fn git(root: &Path, args: &[&str], paths: &[PathBuf]) -> Result<String> {
 
 impl HistoryView {
     pub fn load(root: &Path, path: &Path) -> Result<Self> {
-        let path = path
+        let directory = path.is_dir();
+        let relative = path
             .strip_prefix(root)
-            .context("File is outside its Git repository")?
-            .to_owned();
-        let log = git(
-            root,
-            &[
-                "log",
-                "--follow",
-                "-z",
-                "--format=%H%x00%an%x00%aI%x00%s",
-                "--name-only",
-            ],
-            std::slice::from_ref(&path),
-        )?;
+            .context("Path is outside its Git repository")?;
+        let path = if relative.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            relative.to_owned()
+        };
+        let mut args = vec!["log", "-z", "--format=%H%x00%an%x00%aI%x00%s"];
+        if !directory {
+            args.extend(["--follow", "--name-only"]);
+        }
+        let log = git(root, &args, std::slice::from_ref(&path))?;
         let fields = log.split('\0').collect::<Vec<_>>();
         let mut entries = Vec::new();
         let mut index = 0;
@@ -86,7 +86,11 @@ impl HistoryView {
                 index += 1;
                 continue;
             }
-            anyhow::ensure!(index + 4 < fields.len(), "Incomplete Git history record");
+            let record_len = if directory { 4 } else { 5 };
+            anyhow::ensure!(
+                index + record_len <= fields.len(),
+                "Incomplete Git history record"
+            );
             let id = fields[index];
             anyhow::ensure!(
                 crate::git_links::commit_id(&format!("mdcat-commit:{id}")).is_some(),
@@ -97,17 +101,23 @@ impl HistoryView {
                 author: clean(fields[index + 1]),
                 date: fields[index + 2].to_owned(),
                 subject: clean(fields[index + 3]),
-                path: PathBuf::from(
-                    fields[index + 4]
-                        .strip_prefix('\n')
-                        .unwrap_or(fields[index + 4]),
-                ),
+                path: if directory {
+                    path.clone()
+                } else {
+                    let name = fields[index + 4];
+                    PathBuf::from(name.strip_prefix('\n').unwrap_or(name))
+                },
             });
-            index += 5;
+            index += record_len;
         }
         anyhow::ensure!(
             !entries.is_empty(),
-            "No history for this file (it may be untracked)"
+            "{}",
+            if directory {
+                "No Git history for this directory"
+            } else {
+                "No history for this file (it may be untracked)"
+            }
         );
         let working = git(
             root,
@@ -128,6 +138,7 @@ impl HistoryView {
         }
         let mut view = Self {
             root: root.to_owned(),
+            directory,
             visible: (0..entries.len()).collect(),
             entries,
             cursor: 0,
@@ -511,6 +522,50 @@ mod tests {
     use super::*;
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn directory_history_scopes_commit_and_working_tree_previews_to_the_folder() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let root = dir.path();
+        let scope = root.join("scoped");
+        std::fs::create_dir(&scope).unwrap();
+        for file in ["one.txt", "two.txt"] {
+            std::fs::write(scope.join(file), "committed\n").unwrap();
+        }
+        let git = |args: &[&str]| crate::git_directory::git(root, args, &[]).unwrap();
+        git(&["add", "scoped"]);
+        git(&[
+            "-c",
+            "user.name=Viewer Test",
+            "-c",
+            "user.email=viewer@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "Add scoped files",
+        ]);
+        std::fs::write(root.join("example.txt"), "unrelated local change\n").unwrap();
+        std::fs::write(scope.join("one.txt"), "new scoped contents\n").unwrap();
+
+        let document = crate::navigation::Document::load(scope, Default::default()).unwrap();
+        let mut history = document.open_history().unwrap();
+        assert_eq!(history.title.as_deref(), Some("History: scoped/"));
+        let view = history.file_history.as_mut().unwrap();
+        assert!(view.directory);
+        assert_eq!(view.entries.len(), 2);
+        assert!(view.patch.contains("+new scoped contents"));
+        assert!(!view.patch.contains("unrelated local change"));
+        view.key(key(KeyCode::Down)).unwrap();
+        assert!(view.patch.contains("b/scoped/one.txt"));
+        assert!(view.patch.contains("b/scoped/two.txt"));
+        let diff = history.open_history_diff().unwrap();
+        assert!(diff.diff.is_some() && diff.directory_view.is_none());
+
+        let whole_repo = HistoryView::load(root, root).unwrap();
+        assert!(whole_repo.entries.len() > 2);
+        assert!(whole_repo.patch.contains("unrelated local change"));
     }
 
     #[test]

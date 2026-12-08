@@ -40,6 +40,7 @@ mod code_hover;
 mod diff_view;
 mod directory_view;
 mod file_changes;
+mod find_files;
 mod git_directory;
 mod git_links;
 mod history_view;

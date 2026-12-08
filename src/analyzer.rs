@@ -5,11 +5,13 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::{
+    cursor::Show,
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
         EnableFocusChange, EnableMouseCapture,
     },
     execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use pulldown_cmark::{CodeBlockKind, Event as MarkdownEvent, LinkType, Parser, Tag, TagEnd};
 use pulldown_cmark_mdcat::ratatui::{RenderOptions as TuiRenderOptions, Renderer};
@@ -25,21 +27,48 @@ use ratatui::{
 };
 use ratatui_image::picker::{cap_parser::QueryStdioOptions, Picker};
 
-fn stop_terminal_reporting() -> std::io::Result<()> {
-    let disabled = execute!(
-        std::io::stdout(),
+fn enter_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
+    enable_raw_mode()?;
+    let result = (|| {
+        execute!(
+            std::io::stdout().lock(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableFocusChange,
+            EnableBracketedPaste
+        )?;
+        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
+    })();
+    if result.is_err() {
+        let _ = restore_terminal();
+    }
+    result
+}
+
+fn restore_terminal() -> std::io::Result<()> {
+    // With mouse reporting off, some terminals translate wheel input to arrow
+    // keys on the alternate screen. Leave that screen before disabling capture.
+    let output = execute!(
+        std::io::stdout().lock(),
+        LeaveAlternateScreen,
         DisableMouseCapture,
         DisableFocusChange,
-        DisableBracketedPaste
+        DisableBracketedPaste,
+        Show
     );
-    // Drop queued reports before the shell or editor starts reading the terminal.
+    // Drain terminal output and discard queued input while the tty is still raw.
     #[cfg(unix)]
-    let flushed =
-        nix::sys::termios::tcflush(std::io::stdin(), nix::sys::termios::FlushArg::TCIFLUSH);
-    disabled?;
+    let input = {
+        use nix::sys::termios::{tcdrain, tcflush, FlushArg};
+        let drained = tcdrain(std::io::stdout());
+        let flushed = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
+        drained.and(flushed)
+    };
+    let mode = disable_raw_mode();
+    output?;
     #[cfg(unix)]
-    flushed?;
-    Ok(())
+    input?;
+    mode
 }
 
 fn install_terminal_panic_hook() {
@@ -47,7 +76,7 @@ fn install_terminal_panic_hook() {
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = stop_terminal_reporting();
+            let _ = restore_terminal();
             previous(info);
         }));
     });
@@ -84,6 +113,23 @@ fn batch_scroll(
         }
     }
     Ok((batch, None))
+}
+
+fn read_scroll_batch(
+    first: MouseEvent,
+    accepts: impl Fn(MouseEvent) -> bool,
+) -> std::io::Result<(Vec<MouseEvent>, Option<Event>)> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(8);
+    batch_scroll(first, accepts, || {
+        // Crossterm needs a positive timeout to drain buffered Unix input.
+        if Instant::now() < deadline && event::poll(Duration::from_millis(1))? {
+            event::read().map(Some)
+        } else {
+            Ok(None)
+        }
+    })
 }
 
 fn scroll_document(
@@ -171,6 +217,28 @@ fn counterpart(path: &std::path::Path) -> Option<std::path::PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+fn git_shortcuts(document: &crate::navigation::Document) -> Option<&'static str> {
+    if let Some(history) = &document.file_history {
+        Some(if history.directory {
+            "Ctrl+H: back"
+        } else {
+            "Ctrl+H: back · Ctrl+B: blame"
+        })
+    } else if document.blame.is_some() {
+        Some("Ctrl+B: back · Ctrl+H: history")
+    } else if document.image.is_none()
+        && document
+            .file_changes
+            .as_ref()
+            .and_then(crate::file_changes::FileChanges::changes)
+            .is_some_and(|changes| changes.in_head)
+    {
+        Some("Ctrl+H: history · Ctrl+B: blame")
+    } else {
+        None
+    }
+}
+
 pub fn run(
     filename: &str,
     piped_source: Option<String>,
@@ -218,16 +286,9 @@ pub fn run(
     #[cfg(not(unix))]
     let interrupted = || false;
 
-    // Chain our hook ahead of Ratatui's so reporting stops before raw mode ends.
-    let mut terminal = ratatui::try_init()?;
     install_terminal_panic_hook();
+    let mut terminal = enter_terminal()?;
     let result = (|| -> Result<()> {
-        execute!(
-            std::io::stdout(),
-            EnableMouseCapture,
-            EnableFocusChange,
-            EnableBracketedPaste
-        )?;
         let mut text = Text::default();
         let mut file_changes_worker = crate::file_changes::Worker::default();
         let mut next_file_check = std::time::Instant::now();
@@ -272,6 +333,7 @@ pub fn run(
         let mut svg_picker = None;
         let mut image_state: Option<crate::image_view::ImageView> = None;
         let mut pending_event = None;
+        let mut left_button_in_find = None;
 
         let animation_started = std::time::Instant::now();
         let mut focused = true;
@@ -526,7 +588,13 @@ pub fn run(
                     selected = links.first().map(|link| link.target.clone());
                 }
                 if search.pending_until.is_none() {
+                    let selection = search
+                        .selected_line()
+                        .or_else(|| (search.open && pending_anchor.is_none()).then_some(scroll));
                     search.rebuild(&text);
+                    if let Some(line) = selection {
+                        search.first_at_or_after(line);
+                    }
                 }
                 if no_colour {
                     for line in &mut text.lines {
@@ -557,6 +625,10 @@ pub fn run(
                         if let Some(source_line) = crate::navigation::source_line(&anchor) {
                             highlighted_source_line = Some(source_line);
                             scroll = source_line_scroll(line, height);
+                            if search.current.is_none() {
+                                search.first_at_or_after(line);
+                                search.start_scroll = scroll;
+                            }
                             let actual = source_line.min(document.source.lines().count().max(1));
                             status = if actual == source_line {
                                 format!(" Source line {actual} ")
@@ -667,13 +739,14 @@ pub fn run(
                 .pending_until
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
-                if let Some(line) = search.finish_pending(&text) {
-                    scroll = line.min(max_scroll);
+                if let Some(line) = search.finish_pending(&text).filter(|_| search.focused) {
+                    scroll = source_line_scroll(line, height).min(max_scroll);
                     if let Some(json) = document.json.as_mut() {
                         json.select_row(line);
                     }
                 }
             }
+            search.update_nearby();
             scroll = scroll.min(max_scroll);
             let table_pin = crate::table_chart::pinned_header(
                 &text,
@@ -755,9 +828,17 @@ pub fn run(
                 scroll
             };
             let show_working_tree_status = document.shows_working_tree_status();
+            if highlighted_changes.is_none()
+                && document.image.is_none()
+                && document.file_history.is_none()
+            {
+                document.poll_file_changes(
+                    &mut file_changes_worker,
+                    !no_colour && show_working_tree_status,
+                );
+            }
             if show_working_tree_status && highlighted_changes.is_none() {
                 let formatted = document.is_formatted();
-                document.poll_file_changes(&mut file_changes_worker, !no_colour);
                 if let Some(mut rows) = document
                     .file_changes
                     .as_ref()
@@ -790,40 +871,32 @@ pub fn run(
                     }
                 }
             }
+            let hover_allowed = !query.open
+                && !response.visible
+                && !selection.dragging
+                && !dragging_scrollbar
+                && link_picker.is_none()
+                && (!search.open
+                    || search.popup.drag.is_none()
+                        && mouse_position
+                            .is_none_or(|(x, y)| !search.popup.area.contains((x, y).into())));
             let hovered = mouse_position
-                .filter(|_| {
-                    !query.open
-                        && !response.visible
-                        && !dragging_scrollbar
-                        && !selection.dragging
-                        && link_picker.is_none()
-                })
+                .filter(|_| hover_allowed)
                 .filter(|&(_, row)| pinned_mouse_row(row).is_none())
                 .and_then(|(column, row)| {
                     link_at(&links, table_body_area, table_body_scroll, column, row)
                 })
                 .filter(|link| document.can_open(&link.target))
                 .map(|link| link.target.as_str());
-            let hovered_grep = mouse_position
-                .filter(|_| {
-                    !query.open
-                        && !response.visible
-                        && !dragging_scrollbar
-                        && !selection.dragging
-                        && link_picker.is_none()
-                })
-                .and_then(|(column, row)| {
-                    document
-                        .directory_view
-                        .as_ref()?
-                        .grep_link_at(column, row, area)
-                });
-            let hover_allowed = !query.open
-                && !response.visible
-                && !search.open
-                && !selection.dragging
-                && !dragging_scrollbar
-                && link_picker.is_none();
+            let hovered_grep =
+                mouse_position
+                    .filter(|_| hover_allowed)
+                    .and_then(|(column, row)| {
+                        document
+                            .directory_view
+                            .as_ref()?
+                            .grep_link_at(column, row, area)
+                    });
             if !(hover_allowed && mouse_position.is_some_and(|(x, y)| code_hover.contains(x, y))) {
                 let target = if hover_allowed && hovered.is_none() {
                     mouse_position.and_then(|(x, y)| {
@@ -1031,17 +1104,21 @@ pub fn run(
                     no_colour,
                 );
                 selection.highlight(frame, &text, selection_area, selection_scroll);
-                if let Some(header) = pinned_header.and_then(|row| text.lines.get(row)) {
-                    frame.render_widget(Paragraph::new(header.clone()), ratatui::layout::Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), 1));
+                if let Some(row) = pinned_header {
+                    if let Some(header) = text.lines.get(row) {
+                        frame.render_widget(Paragraph::new(header.clone()), ratatui::layout::Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), 1));
+                        search.highlight(frame, ratatui::layout::Rect::new(area.x, area.y, area.width, 3), row, no_colour);
+                    }
                 }
                 if let Some((first, lines)) = table_pin {
                     let rect = ratatui::layout::Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), lines as u16);
+                    let header = ratatui::layout::Rect::new(area.x, area.y, area.width, lines as u16 + 2);
                     frame.render_widget(Clear, rect);
                     frame.render_widget(Paragraph::new(Text::from(text.lines[first..first + lines].to_vec())), rect);
                     if let Some(rows) = &highlighted_changes {
-                        let header = ratatui::layout::Rect::new(area.x, area.y, area.width, lines as u16 + 2);
                         draw_file_changes(frame, header, first, rows, !no_colour, settings.theme.is_dark);
                     }
+                    search.highlight(frame, header, first, no_colour);
                     if hover_allowed {
                         if let Some(mouse) = mouse_position {
                             crate::table_chart::highlight_pinned(frame, area, table_body_scroll, &table_bounds, (first, lines), mouse, no_colour, settings.theme.is_dark);
@@ -1058,14 +1135,7 @@ pub fn run(
                 );
                 let indexing_status = code_hover.indexing_status();
                 let hint_width = draw_indexing_progress(frame, area, hint_width, indexing_status.as_deref());
-                let search_footer = if let Some(input) = &grep_input {
-                    let (footer, cursor) = input.footer(usize::from(hint_width));
-                    Some((footer.replacen(" Find:", " Grep:", 1), cursor))
-                } else if search.open {
-                    Some(search.footer(usize::from(hint_width)))
-                } else {
-                    None
-                };
+                let search_footer = grep_input.as_ref().map(|input| input.prompt(" Grep: ", usize::from(hint_width)));
                 let directory_footer = document.directory_view.as_ref().map(|view| view.footer());
                 let tensor_footer = document.tensor.as_ref().map(|view| view.footer());
                 let hint = if let Some((hint, _)) = search_footer.as_ref() {
@@ -1080,19 +1150,19 @@ pub fn run(
                     } else if directory_footer.is_some() {
                         ""
                     } else if document.file_history.is_some() {
-                        " Ctrl+H: back · ↑↓: select · Space/right click: base · Enter: diff · Tab: focus · PgUp/Dn: scroll · Ctrl+F: find "
+                        " ↑↓: select · Space/right click: base · Enter: diff · Tab: focus · PgUp/Dn: scroll · Ctrl+F: find "
                     } else if document.blame.is_some() {
-                        " Ctrl+B: back · click commit: diff · Ctrl+F: search "
+                        " Click commit: diff · Ctrl+F: search "
                     } else if let Some(mode) = document.diff.as_ref().and_then(|diff| diff.view_mode()) {
                         if mode == "full" { " Full files · v: changed sections · c/e: fold/expand " } else { " Changed sections · v: full files · c/e: fold/expand " }
                     } else if document.json.is_some() {
-                        " Enter: fold · c/e: fold/expand all · Ctrl+B: blame "
+                        " Enter: fold · c/e: fold/expand all · Ctrl+F: find "
                     } else if document.is_formatted() {
-                        " Formatted view · Ctrl+O: original · Tab: links "
+                        " Formatted view · Ctrl+O: original · Tab: links · Ctrl+F: find "
                     } else if document.can_format() {
-                        " Ctrl+B: blame · Ctrl+H: history · Ctrl+O: format "
+                        " Original source · Ctrl+O: format · Ctrl+F: find "
                     } else if document.path.is_file() && document.image.is_none() {
-                        " Ctrl+B: blame · Ctrl+H: history · Ctrl+F: search "
+                        " Ctrl+F: search "
                     } else {
                         ""
                     }
@@ -1122,16 +1192,17 @@ pub fn run(
                     } else {
                         Style::default()
                     };
-                    let hint_line = if search_footer.is_none()
-                        && hovered_path.is_none()
-                        && status.is_empty()
-                    {
-                        directory_footer.unwrap_or_else(|| Line::from(hint))
+                    let show_hints = search_footer.is_none() && hovered_path.is_none();
+                    let hint_line = if let Some(shortcuts) = (show_hints && !search.focused).then(|| git_shortcuts(&document)).flatten() {
+                        use ratatui::text::Span;
+                        Line::from(vec![Span::raw(" "), Span::raw(shortcuts), Span::raw(" · "), Span::styled(hint.trim_start(), hint_style)])
+                    } else if show_hints && status.is_empty() {
+                        directory_footer.unwrap_or_else(|| Line::from(hint)).style(hint_style)
                     } else {
-                        Line::from(hint)
+                        Line::from(hint).style(hint_style)
                     };
                     frame.render_widget(
-                        hint_line.style(hint_style),
+                        hint_line,
                         ratatui::layout::Rect::new(
                             area.x + 2,
                             area.bottom().saturating_sub(1),
@@ -1203,6 +1274,9 @@ pub fn run(
                         }
                     }
                 }
+                if search.open {
+                    search.draw_popup(frame, bounds, &text, no_colour, settings.theme.is_dark);
+                }
                 if response.visible {
                     response.draw(frame);
                 }
@@ -1246,7 +1320,7 @@ pub fn run(
             if !query.open && !response.visible && link_picker.is_none() {
                 poll_timeout = selection.poll_timeout(poll_timeout, std::time::Instant::now());
             }
-            if let Some(deadline) = grep_deadline {
+            if let Some(deadline) = grep_deadline.into_iter().chain(search.pending_until).min() {
                 poll_timeout =
                     poll_timeout.min(deadline.saturating_duration_since(std::time::Instant::now()));
             }
@@ -1308,6 +1382,10 @@ pub fn run(
             let mut pasted_path = false;
             let mut open_directory_all = false;
             let mut go_back = false;
+            let mut find_action = None;
+            let mut find_target = None;
+            let mut find_query = None;
+            let mut clicked_nearby_result = false;
             let event = match pending_event.take() {
                 Some(event) => event,
                 None => event::read()?,
@@ -1315,9 +1393,35 @@ pub fn run(
             if is_interrupt_key(&event) {
                 break;
             }
-            if let Event::Mouse(mouse) = &event {
+            let find_interactive = search.open
+                && link_picker.is_none()
+                && !query.open
+                && !response.visible
+                && grep_input.is_none();
+            let mouse_to_find = if let Event::Mouse(mouse) = &event {
                 mouse_position = Some((mouse.column, mouse.row));
-            }
+                let over_find = find_interactive && search.popup.contains_mouse(*mouse);
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        left_button_in_find = Some(over_find);
+                        if over_find {
+                            search.focus(scroll);
+                        } else {
+                            search.focused = false;
+                        }
+                        over_find
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        left_button_in_find.unwrap_or(over_find)
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        left_button_in_find.take().unwrap_or(over_find)
+                    }
+                    _ => over_find,
+                }
+            } else {
+                false
+            };
             let is_mouse = matches!(event, Event::Mouse(_));
             match event {
                 Event::Paste(value) if grep_input.is_some() => {
@@ -1326,14 +1430,9 @@ pub fn run(
                             Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
                     }
                 }
-                Event::Paste(value) if search.open => {
+                Event::Paste(value) if search.focused => {
                     if search.paste(&value) {
-                        if let Some(line) = search.input_changed(&text) {
-                            scroll = line.min(max_scroll);
-                            if let Some(json) = document.json.as_mut() {
-                                json.select_row(line);
-                            }
-                        }
+                        search.input_changed(std::time::Instant::now());
                     }
                 }
                 Event::Paste(path) => {
@@ -1341,6 +1440,55 @@ pub fn run(
                     if !path.is_empty() {
                         open_target = Some(path.to_owned());
                         pasted_path = true;
+                    }
+                }
+                Event::Mouse(mouse) if mouse_to_find => {
+                    let position = (mouse.column, mouse.row).into();
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left)
+                            if search
+                                .popup
+                                .close_button()
+                                .is_some_and(|button| button.contains(position)) =>
+                        {
+                            find_action = Some(FindAction::Cancel);
+                        }
+                        MouseEventKind::Down(MouseButton::Left)
+                            if mouse.row == search.popup.area.y =>
+                        {
+                            search.popup.drag = Some(mouse.column - search.popup.area.x);
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            if let Some(index) = search
+                                .popup
+                                .item_at(mouse)
+                                .filter(|&index| search.is_selectable(index))
+                            {
+                                let nearby_was_expanded = search.nearby.expanded;
+                                find_target = search.select_result(index);
+                                clicked_nearby_result =
+                                    nearby_was_expanded && search.nearby_hit().is_some();
+                            }
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            if let Some(offset) = search.popup.drag {
+                                search.popup.position =
+                                    Some((mouse.column.saturating_sub(offset), mouse.row));
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => search.popup.drag = None,
+                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                            let (batch, next) = read_scroll_batch(mouse, |mouse| {
+                                (wheel_step(mouse.kind).is_some()
+                                    || mouse.kind == MouseEventKind::Moved)
+                                    && search.popup.contains_mouse(mouse)
+                            })?;
+                            pending_event = next;
+                            for step in batch.iter().filter_map(|mouse| wheel_step(mouse.kind)) {
+                                find_target = search.move_result(step);
+                            }
+                        }
+                        _ => (),
                     }
                 }
                 Event::Mouse(mouse)
@@ -1353,32 +1501,18 @@ pub fn run(
                                 && !code_hover.contains(mouse.column, mouse.row)) =>
                 {
                     use crate::history_view::HistoryView;
-                    use std::time::{Duration, Instant};
 
                     let tensor = document.tensor.is_some();
                     let in_history = document.file_history.is_some();
                     let history_pane = HistoryView::mouse_in_preview(mouse, area);
-                    let deadline = Instant::now() + Duration::from_millis(8);
-                    let (batch, next) = batch_scroll(
-                        mouse,
-                        |mouse| {
-                            (wheel_step(mouse.kind).is_some()
-                                || mouse.kind == MouseEventKind::Moved)
-                                && (tensor || !code_hover.contains(mouse.column, mouse.row))
-                                && (!in_history
-                                    || mouse.kind == MouseEventKind::Moved
-                                    || HistoryView::mouse_in_preview(mouse, area) == history_pane)
-                        },
-                        || {
-                            // Crossterm's Unix reader needs a positive timeout to drain
-                            // events that are already buffered.
-                            if Instant::now() < deadline && event::poll(Duration::from_millis(1))? {
-                                event::read().map(Some)
-                            } else {
-                                Ok(None)
-                            }
-                        },
-                    )?;
+                    let (batch, next) = read_scroll_batch(mouse, |mouse| {
+                        (wheel_step(mouse.kind).is_some() || mouse.kind == MouseEventKind::Moved)
+                            && (!find_interactive || !search.popup.contains_mouse(mouse))
+                            && (tensor || !code_hover.contains(mouse.column, mouse.row))
+                            && (!in_history
+                                || mouse.kind == MouseEventKind::Moved
+                                || HistoryView::mouse_in_preview(mouse, area) == history_pane)
+                    })?;
                     pending_event = next;
                     let last = batch.last().unwrap();
                     mouse_position = Some((last.column, last.row));
@@ -1444,6 +1578,7 @@ pub fn run(
                 Event::Key(key)
                     if key.kind != KeyEventKind::Release
                         && key.code == KeyCode::Esc
+                        && !search.focused
                         && code_hover.visible() =>
                 {
                     code_hover.dismiss()
@@ -1470,6 +1605,8 @@ pub fn run(
                 Event::Mouse(mouse) if code_hover.contains(mouse.column, mouse.row) => {}
                 Event::FocusLost => {
                     code_hover.dismiss();
+                    left_button_in_find = None;
+                    search.popup.drag = None;
                     if let Some(view) = document.directory_view.as_mut() {
                         view.set_marker_focus(false);
                     }
@@ -1621,7 +1758,6 @@ pub fn run(
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release && grep_input.is_some() => {
                     let input = grep_input.as_mut().unwrap();
-                    let old_input = input.input.clone();
                     match key.code {
                         KeyCode::Esc => {
                             grep_input = None;
@@ -1654,38 +1790,12 @@ pub fn run(
                             }
                             grep_snapshot = None;
                         }
-                        KeyCode::Left => input.move_cursor(false),
-                        KeyCode::Right => input.move_cursor(true),
-                        KeyCode::Home => input.cursor = 0,
-                        KeyCode::End => input.cursor = input.input.len(),
-                        KeyCode::Backspace if input.cursor > 0 => {
-                            let end = input.cursor;
-                            input.move_cursor(false);
-                            input.input.drain(input.cursor..end);
-                        }
-                        KeyCode::Delete if input.cursor < input.input.len() => {
-                            let start = input.cursor;
-                            input.move_cursor(true);
-                            input.input.drain(start..input.cursor);
-                            input.cursor = start;
-                        }
-                        KeyCode::Char(c)
-                            if !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                                && !c.is_control() =>
-                        {
-                            input.input.insert(input.cursor, c);
-                            input.cursor += c.len_utf8();
+                        _ if input.edit_input(key) => {
+                            grep_deadline = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(150),
+                            );
                         }
                         _ => (),
-                    }
-                    if grep_input
-                        .as_ref()
-                        .is_some_and(|input| input.input != old_input)
-                    {
-                        grep_deadline =
-                            Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
                     }
                 }
                 Event::Key(key)
@@ -1696,82 +1806,54 @@ pub fn run(
                 {
                     grep_snapshot = Some(document.directory_view.as_ref().unwrap().grep_snapshot());
                     grep_input = Some(Search::default());
+                    search.focused = false;
                 }
-                Event::Key(key) if key.kind != KeyEventKind::Release && search.open => {
-                    let old_input = search.input.clone();
+                Event::Key(key)
+                    if key.kind != KeyEventKind::Release
+                        && search.open
+                        && (search.focused || key.code == KeyCode::Esc) =>
+                {
                     match key.code {
-                        KeyCode::Esc => {
-                            search.open = false;
-                            search.pending_until = None;
-                            search.query.clone_from(&search.original_query);
-                            search.rebuild(&text);
-                            search.current = search
-                                .original_current
-                                .filter(|index| *index < search.matches.len());
-                            scroll = search.original_scroll.min(max_scroll);
-                            status.clone_from(&search.original_status);
-                            if let (Some(json), Some(cursor)) =
-                                (document.json.as_mut(), search.original_json_cursor)
-                            {
-                                json.select_row(cursor);
-                            }
-                        }
-                        KeyCode::Enter => {
-                            search.open = false;
-                            if search.pending_until.is_some() {
-                                if let Some(line) = search.finish_pending(&text) {
-                                    scroll = line.min(max_scroll);
-                                    if let Some(json) = document.json.as_mut() {
-                                        json.select_row(line);
-                                    }
-                                }
-                            }
-                            status = if search.query.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" {} matches for '{}' ", search.matches.len(), search.query)
-                            };
-                            if search.matches.is_empty() {
-                                if !search.query.is_empty() {
-                                    zero_match_notice =
-                                        Some((std::time::Instant::now(), status.clone()));
-                                }
-                                search = Search::default();
-                            }
-                        }
-                        KeyCode::Left => search.move_cursor(false),
-                        KeyCode::Right => search.move_cursor(true),
-                        KeyCode::Home => search.cursor = 0,
-                        KeyCode::End => search.cursor = search.input.len(),
-                        KeyCode::Backspace if search.cursor > 0 => {
-                            let end = search.cursor;
-                            search.move_cursor(false);
-                            search.input.drain(search.cursor..end);
-                        }
-                        KeyCode::Delete if search.cursor < search.input.len() => {
-                            let start = search.cursor;
-                            search.move_cursor(true);
-                            search.input.drain(start..search.cursor);
-                            search.cursor = start;
-                        }
-                        KeyCode::Char(c)
-                            if !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                                && !c.is_control() =>
+                        KeyCode::Esc => find_action = Some(FindAction::Cancel),
+                        KeyCode::Enter => find_action = Some(FindAction::Accept),
+                        KeyCode::Tab | KeyCode::BackTab => search.focused = false,
+                        KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                            if key.modifiers.contains(KeyModifiers::ALT) =>
                         {
-                            search.input.insert(search.cursor, c);
-                            search.cursor += c.len_utf8();
+                            let (dx, dy) = match key.code {
+                                KeyCode::Left => (-2, 0),
+                                KeyCode::Right => (2, 0),
+                                KeyCode::Up => (0, -1),
+                                _ => (0, 1),
+                            };
+                            search.popup.position = Some((
+                                search.popup.area.x.saturating_add_signed(dx),
+                                search.popup.area.y.saturating_add_signed(dy),
+                            ));
                         }
-                        _ => {}
-                    }
-                    if search.open && search.input != old_input {
-                        if let Some(line) = search.input_changed(&text) {
-                            scroll = line.min(max_scroll);
-                            if let Some(json) = document.json.as_mut() {
-                                json.select_row(line);
-                            }
+                        KeyCode::Up => find_target = search.move_result(-1),
+                        KeyCode::Down => find_target = search.move_result(1),
+                        KeyCode::PageUp | KeyCode::PageDown => {
+                            let borders_and_header =
+                                2 + u16::from(search.popup.pinned_file.is_some());
+                            let page = isize::from(
+                                search
+                                    .popup
+                                    .area
+                                    .height
+                                    .saturating_sub(borders_and_header)
+                                    .max(1) as i16,
+                            );
+                            find_target = search.move_result(if key.code == KeyCode::PageUp {
+                                -page
+                            } else {
+                                page
+                            });
                         }
+                        _ if search.edit_input(key) => {
+                            search.input_changed(std::time::Instant::now());
+                        }
+                        _ => (),
                     }
                 }
                 Event::Key(key)
@@ -1904,14 +1986,9 @@ pub fn run(
                         && key.code == KeyCode::Char('f')
                         && key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
-                    search.open = true;
-                    search.input.clone_from(&search.query);
-                    search.cursor = search.input.len();
-                    search.original_query.clone_from(&search.query);
-                    search.original_scroll = scroll;
-                    search.original_current = search.current;
-                    search.original_status.clone_from(&status);
-                    search.original_json_cursor = document.json.as_ref().map(|json| json.cursor);
+                    search.open_for(&document, scroll);
+                    dragging_scrollbar = false;
+                    selection.dragging = false;
                 }
                 Event::Key(key)
                     if key.kind != KeyEventKind::Release
@@ -1955,14 +2032,10 @@ pub fn run(
                         0
                     };
                     match document.toggle_formatting() {
-                        Ok(formatted) => {
+                        Ok(_) => {
                             highlighted_source_line = None;
                             highlighted_row = None;
-                            status = if formatted {
-                                " Formatted view · Ctrl+O: original · file unchanged ".into()
-                            } else {
-                                " Original source ".into()
-                            };
+                            status.clear();
                             if scroll > source_start {
                                 let anchor = source_start
                                     + formatted_line_position(
@@ -2024,7 +2097,7 @@ pub fn run(
                         search = Search::default();
                         status.clear();
                     } else if let Some(line) = search.next(key.code == KeyCode::Right) {
-                        scroll = line.min(max_scroll);
+                        scroll = source_line_scroll(line, height).min(max_scroll);
                         if let Some(json) = document.json.as_mut() {
                             json.select_row(line);
                         }
@@ -2039,7 +2112,7 @@ pub fn run(
                         && !search.matches.is_empty() =>
                 {
                     if let Some(line) = search.next(key.code == KeyCode::Char('n')) {
-                        scroll = line.min(max_scroll);
+                        scroll = source_line_scroll(line, height).min(max_scroll);
                         if let Some(json) = document.json.as_mut() {
                             json.select_row(line);
                         }
@@ -2542,6 +2615,68 @@ pub fn run(
                 },
                 _ => {}
             }
+            if clicked_nearby_result || matches!(find_action, Some(FindAction::Accept)) {
+                if search.pending_until.is_some() {
+                    find_target = search.finish_pending(&text);
+                }
+                if let Some(hit) = search.nearby_hit() {
+                    find_action = None;
+                    if let Ok(mut url) = url::Url::from_file_path(hit.path.as_path()) {
+                        url.set_fragment(Some(&format!("L{}", hit.line)));
+                        open_target = Some(url.to_string());
+                        find_query = Some(search.query.clone());
+                    } else {
+                        status = " Could not open the search result path ".into();
+                    }
+                } else if search.can_expand()
+                    && (search.results.is_empty() || search.nearby.selected.is_some())
+                {
+                    match search.nearby.state {
+                        NearbyState::Idle => {
+                            search.nearby.start(&search.query);
+                            search.nearby.expand();
+                            find_action = None;
+                        }
+                        NearbyState::Running(_) => find_action = None,
+                        _ => (),
+                    }
+                }
+            }
+            if let Some(action) = find_action {
+                search.open = false;
+                search.focused = false;
+                search.popup.drag = None;
+                search.nearby.reset();
+                match action {
+                    FindAction::Cancel => {
+                        search.pending_until = None;
+                        search.query.clone_from(&search.original_query);
+                        search.rebuild(&text);
+                        search.current = search
+                            .original_current
+                            .filter(|index| *index < search.matches.len());
+                    }
+                    FindAction::Accept => {
+                        find_target = search.selected_line();
+                        status = if search.query.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {} matches for '{}' ", search.matches.len(), search.query)
+                        };
+                        if search.matches.is_empty() && !search.query.is_empty() {
+                            zero_match_notice = Some((std::time::Instant::now(), status.clone()));
+                            search.query.clear();
+                            search.current = None;
+                        }
+                    }
+                }
+            }
+            if let Some(line) = find_target {
+                scroll = source_line_scroll(line, height).min(max_scroll);
+                if let Some(json) = document.json.as_mut() {
+                    json.select_row(line);
+                }
+            }
             if is_mouse && rendered_width.is_some() {
                 if let Some(json) = document.json.as_mut() {
                     if json.cursor < scroll {
@@ -2726,7 +2861,16 @@ pub fn run(
                         query = crate::query::Query::new(model);
                         response.visible = false;
                         link_picker = None;
-                        search = Search::default();
+                        let popup_position = search.popup.position;
+                        search = Search {
+                            query: find_query.unwrap_or_default(),
+                            ..Search::default()
+                        };
+                        if clicked_nearby_result {
+                            search.popup.position = popup_position;
+                            search.open_for(&document, scroll);
+                            search.nearby.expanded = true;
+                        }
                     }
                     Err(error) => status = format!(" {error:#} "),
                 }
@@ -2734,11 +2878,9 @@ pub fn run(
         }
         Ok(())
     })();
-    let input_restore = stop_terminal_reporting();
-    let restore = ratatui::try_restore();
     drop(terminal);
+    let restore = restore_terminal();
     result?;
-    input_restore?;
     restore?;
     #[cfg(unix)]
     if let Some(signal) = interrupt_signal.or_else(|| signals.pending().next()) {
@@ -2751,10 +2893,7 @@ fn edit_in_nano(
     terminal: &mut ratatui::DefaultTerminal,
     path: &std::path::Path,
 ) -> Result<std::process::ExitStatus> {
-    let input_restore = stop_terminal_reporting();
-    let restore = ratatui::try_restore();
-    input_restore?;
-    restore?;
+    restore_terminal()?;
     let shell = std::env::var_os("SHELL").map(std::path::PathBuf::from);
     let shell_name = shell
         .as_ref()
@@ -2777,13 +2916,7 @@ fn edit_in_nano(
             .arg(path)
             .status(),
     };
-    *terminal = ratatui::try_init()?;
-    execute!(
-        std::io::stdout(),
-        EnableMouseCapture,
-        EnableFocusChange,
-        EnableBracketedPaste
-    )?;
+    *terminal = enter_terminal()?;
     Ok(result?)
 }
 
@@ -2844,20 +2977,193 @@ fn zero_match_notice_style(
 #[derive(Default)]
 struct Search {
     open: bool,
+    focused: bool,
     input: String,
     cursor: usize,
     query: String,
     matches: Vec<(usize, usize, usize)>,
+    results: Vec<usize>,
     current: Option<usize>,
     original_query: String,
-    original_scroll: usize,
+    start_scroll: usize,
     original_current: Option<usize>,
-    original_status: String,
-    original_json_cursor: Option<usize>,
     pending_until: Option<std::time::Instant>,
+    popup: FindPopup,
+    nearby: NearbyFind,
+}
+
+#[derive(Default)]
+struct FindPopup {
+    area: ratatui::layout::Rect,
+    position: Option<(u16, u16)>,
+    drag: Option<u16>,
+    offset: usize,
+    pinned_file: Option<usize>,
+}
+
+enum FindAction {
+    Accept,
+    Cancel,
+}
+
+#[derive(Default)]
+struct NearbyFind {
+    scope: Option<crate::find_files::Scope>,
+    state: NearbyState,
+    expanded: bool,
+    selected: Option<usize>,
+}
+
+#[derive(Default)]
+enum NearbyState {
+    #[default]
+    Idle,
+    Running(crate::find_files::Scan),
+    Ready(Vec<crate::find_files::Row>),
+    Failed(String),
+}
+
+impl NearbyFind {
+    fn reset(&mut self) {
+        self.state = NearbyState::Idle;
+        self.expanded = false;
+        self.selected = None;
+    }
+
+    fn start(&mut self, query: &str) {
+        if let Some(scope) = &self.scope {
+            self.state = match crate::find_files::Scan::start(scope.clone(), query.to_owned()) {
+                Ok(scan) => NearbyState::Running(scan),
+                Err(error) => NearbyState::Failed(error.to_string()),
+            };
+        }
+    }
+
+    fn expand(&mut self) {
+        self.expanded = true;
+        self.selected = match &self.state {
+            NearbyState::Idle | NearbyState::Running(_) => Some(0),
+            NearbyState::Ready(rows) => rows
+                .iter()
+                .position(|row| matches!(row, crate::find_files::Row::Hit(_))),
+            NearbyState::Failed(_) => None,
+        };
+    }
+
+    fn poll(&mut self) {
+        let NearbyState::Running(scan) = &self.state else {
+            return;
+        };
+        let Some(result) = scan.poll() else { return };
+        self.state = match result {
+            Ok(rows) => NearbyState::Ready(rows),
+            Err(error) => NearbyState::Failed(error.to_string()),
+        };
+        if self.selected.is_some() {
+            self.expand();
+        }
+    }
+
+    fn row(&self, index: usize) -> Option<&crate::find_files::Row> {
+        if let NearbyState::Ready(rows) = &self.state {
+            rows.get(index)
+        } else {
+            None
+        }
+    }
+
+    fn file_header_above(&self, index: usize) -> Option<usize> {
+        use crate::find_files::Row;
+
+        let NearbyState::Ready(rows) = &self.state else {
+            return None;
+        };
+        if !self.expanded || !matches!(rows.get(index)?, Row::Hit(_)) {
+            return None;
+        }
+        rows[..index]
+            .iter()
+            .rposition(|row| matches!(row, Row::File(_)))
+    }
+}
+
+impl FindPopup {
+    fn fit(&mut self, bounds: ratatui::layout::Rect, count: usize) {
+        let width = (bounds.width / 3)
+            .saturating_sub(4)
+            .clamp(20, 80)
+            .min(bounds.width);
+        let max_height = (bounds.height / 2).clamp(3, 14).min(bounds.height);
+        let height = (count.max(1) + 2).min(usize::from(max_height)) as u16;
+        let right_margin = (bounds.width / 10)
+            .min(bounds.width - width)
+            .saturating_sub(2);
+        let (x, y) = self.position.unwrap_or((
+            bounds.right() - width - right_margin,
+            bounds.y + (bounds.height / 3).saturating_sub(8),
+        ));
+        self.area = ratatui::layout::Rect::new(
+            x.clamp(bounds.x, bounds.right() - width),
+            y.clamp(bounds.y, bounds.bottom() - height),
+            width,
+            height,
+        );
+    }
+
+    fn contains_mouse(&self, mouse: MouseEvent) -> bool {
+        self.area.contains((mouse.column, mouse.row).into())
+    }
+
+    fn item_at(&self, mouse: MouseEvent) -> Option<usize> {
+        let inner = self.area.inner(ratatui::layout::Margin::new(1, 1));
+        if !inner.contains((mouse.column, mouse.row).into()) {
+            return None;
+        }
+        usize::from(mouse.row - inner.y)
+            .checked_sub(usize::from(self.pinned_file.is_some()))
+            .map(|row| self.offset + row)
+    }
+
+    fn close_button(&self) -> Option<ratatui::layout::Rect> {
+        (self.area.width >= 15 && self.area.height > 0).then(|| {
+            // The right-aligned title leaves one border glyph after [x].
+            ratatui::layout::Rect::new(self.area.right() - 5, self.area.y, 3, 1)
+        })
+    }
 }
 
 impl Search {
+    fn open_for(&mut self, document: &crate::navigation::Document, scroll: usize) {
+        self.focus(scroll);
+        if self.open {
+            return;
+        }
+        self.open = true;
+        self.input.clone_from(&self.query);
+        self.cursor = self.input.len();
+        self.original_query.clone_from(&self.query);
+        self.original_current = self.current;
+        self.nearby.scope = (document.image.is_none()
+            && document.tensor.is_none()
+            && !document.has_inline_gguf_metadata()
+            && document.path.is_file())
+        .then(|| crate::find_files::Scope {
+            source: document.path.clone(),
+            project: document.commits.root.clone(),
+        });
+        self.nearby.reset();
+        if self.current.is_none() {
+            self.first_at_or_after(scroll);
+        }
+    }
+
+    fn focus(&mut self, scroll: usize) {
+        if !self.focused {
+            self.start_scroll = scroll;
+            self.focused = true;
+        }
+    }
+
     fn paste(&mut self, value: &str) -> bool {
         // The prompt is a single line. Keep spaces within the paste and ignore
         // trailing line endings copied from a terminal or editor.
@@ -2879,32 +3185,30 @@ impl Search {
         true
     }
 
-    fn input_changed(&mut self, text: &Text<'_>) -> Option<usize> {
+    fn input_changed(&mut self, now: std::time::Instant) {
         self.query.clone_from(&self.input);
-        self.schedule(text)
-    }
-
-    fn schedule(&mut self, text: &Text<'_>) -> Option<usize> {
-        let length = self.query.chars().count();
-        if (1..3).contains(&length) {
-            self.matches.clear();
-            self.current = None;
-            self.pending_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
-            None
-        } else {
-            self.finish_pending(text)
-        }
+        self.popup.offset = 0;
+        self.nearby.reset();
+        self.matches.clear();
+        self.results.clear();
+        self.current = None;
+        let delay = match self.query.chars().count() {
+            0 => None,
+            1 => Some(2500),
+            2 => Some(1000),
+            3 => Some(250),
+            _ => Some(100),
+        };
+        self.pending_until = delay.map(|ms| now + std::time::Duration::from_millis(ms));
     }
 
     fn finish_pending(&mut self, text: &Text<'_>) -> Option<usize> {
         self.pending_until = None;
         self.rebuild(text);
-        self.first_at_or_after(self.original_scroll)
+        self.first_at_or_after(self.start_scroll)
     }
 
-    fn footer(&self, width: usize) -> (String, usize) {
-        let prefix = " Find: ";
+    fn prompt(&self, prefix: &str, width: usize) -> (String, usize) {
         let mut start = 0;
         while start < self.cursor
             && prefix.len() + Line::raw(&self.input[start..self.cursor]).width() >= width
@@ -2926,19 +3230,58 @@ impl Search {
         }
     }
 
+    fn edit_input(&mut self, key: event::KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Left => self.move_cursor(false),
+            KeyCode::Right => self.move_cursor(true),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Backspace if self.cursor > 0 => {
+                let end = self.cursor;
+                self.move_cursor(false);
+                self.input.drain(self.cursor..end);
+                return true;
+            }
+            KeyCode::Delete if self.cursor < self.input.len() => {
+                let start = self.cursor;
+                self.move_cursor(true);
+                self.input.drain(start..self.cursor);
+                self.cursor = start;
+                return true;
+            }
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && !self.input.is_empty() =>
+            {
+                self.input.clear();
+                self.cursor = 0;
+                return true;
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) && !c.is_control() =>
+            {
+                self.input.insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+                return true;
+            }
+            _ => (),
+        }
+        false
+    }
+
     fn rebuild(&mut self, text: &Text<'_>) {
         self.matches.clear();
+        self.results.clear();
         self.current = None;
         if self.query.is_empty() {
             return;
         }
-        let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(&self.query))
-            .case_insensitive(true)
-            .build()
-        else {
+        let Ok(pattern) = crate::find_files::literal_pattern(&self.query) else {
             return;
         };
         for (line, text) in text.lines.iter().enumerate() {
+            let first = self.matches.len();
             let content = text
                 .spans
                 .iter()
@@ -2951,6 +3294,9 @@ impl Search {
                     self.matches.push((line, start, end));
                 }
             }
+            if self.matches.len() != first {
+                self.results.push(first);
+            }
         }
     }
 
@@ -2958,13 +3304,284 @@ impl Search {
         if self.matches.is_empty() {
             return None;
         }
-        let index = self
-            .matches
-            .iter()
-            .position(|entry| entry.0 >= line)
-            .unwrap_or(0);
+        let index = self.matches.partition_point(|entry| entry.0 < line) % self.matches.len();
         self.current = Some(index);
         Some(self.matches[index].0)
+    }
+
+    fn selected_line(&self) -> Option<usize> {
+        self.matches.get(self.current?).map(|entry| entry.0)
+    }
+
+    fn selected_result(&self) -> Option<usize> {
+        if let Some(nearby) = self.nearby.selected {
+            return Some(self.results.len() + nearby);
+        }
+        self.results
+            .partition_point(|&first| first <= self.current.unwrap_or(0))
+            .checked_sub(1)
+    }
+
+    fn select_result(&mut self, index: usize) -> Option<usize> {
+        if let Some(&first) = self.results.get(index) {
+            self.nearby.selected = None;
+            self.current = Some(first);
+            return self.selected_line();
+        }
+        if self.is_selectable(index) {
+            if matches!(self.nearby.state, NearbyState::Idle) {
+                self.nearby.start(&self.query);
+            }
+            if self.nearby.expanded {
+                self.nearby.selected = Some(index - self.results.len());
+            } else {
+                self.nearby.expand();
+            }
+        }
+        None
+    }
+
+    fn move_result(&mut self, rows: isize) -> Option<usize> {
+        let last = self.popup_rows().checked_sub(1)?;
+        let Some(selected) = self.selected_result() else {
+            let first = (0..=last).find(|&index| self.is_selectable(index))?;
+            return self.select_result(first);
+        };
+        let target = selected.saturating_add_signed(rows).min(last);
+        let next = if rows < 0 {
+            (0..=target)
+                .rev()
+                .find(|&index| self.is_selectable(index))
+                .or_else(|| (target..selected).find(|&index| self.is_selectable(index)))
+        } else {
+            (target..=last)
+                .find(|&index| self.is_selectable(index))
+                .or_else(|| {
+                    (selected.saturating_add(1)..target)
+                        .rev()
+                        .find(|&index| self.is_selectable(index))
+                })
+        }?;
+        self.select_result(next)
+    }
+
+    fn can_expand(&self) -> bool {
+        self.nearby.scope.is_some() && !self.query.is_empty() && self.pending_until.is_none()
+    }
+
+    fn popup_rows(&self) -> usize {
+        self.results.len()
+            + if self.can_expand() {
+                match &self.nearby.state {
+                    NearbyState::Ready(rows) if self.nearby.expanded => rows.len().max(1),
+                    _ => 1,
+                }
+            } else {
+                0
+            }
+    }
+
+    fn is_selectable(&self, index: usize) -> bool {
+        if index < self.results.len() {
+            return true;
+        }
+        let index = index - self.results.len();
+        self.can_expand()
+            && match &self.nearby.state {
+                NearbyState::Idle | NearbyState::Running(_) => index == 0,
+                NearbyState::Ready(rows) if !self.nearby.expanded => index == 0 && !rows.is_empty(),
+                _ => matches!(self.nearby.row(index), Some(crate::find_files::Row::Hit(_))),
+            }
+    }
+
+    fn update_nearby(&mut self) {
+        if !self.open || !self.can_expand() {
+            return;
+        }
+        if matches!(self.nearby.state, NearbyState::Idle) {
+            self.nearby.start(&self.query);
+        }
+        self.nearby.poll();
+        if self.results.is_empty()
+            && !self.nearby.expanded
+            && !matches!(self.nearby.state, NearbyState::Idle)
+        {
+            self.nearby.expand();
+        }
+    }
+
+    fn nearby_hit(&self) -> Option<&crate::find_files::Hit> {
+        match self.nearby.row(self.nearby.selected?)? {
+            crate::find_files::Row::Hit(hit) => Some(hit),
+            _ => None,
+        }
+    }
+
+    fn draw_popup(
+        &mut self,
+        frame: &mut ratatui::Frame<'_>,
+        bounds: ratatui::layout::Rect,
+        text: &Text<'_>,
+        no_colour: bool,
+        dark: bool,
+    ) {
+        let count = self.popup_rows();
+        self.popup.fit(bounds, count);
+        let area = self.popup.area;
+        let close_button = self.popup.close_button();
+        let input_width =
+            close_button.map_or(area.width.saturating_sub(2), |button| button.x - area.x - 2);
+        let (prompt, cursor) = self.prompt(" Find: ", usize::from(input_width));
+        let mut block = popup_block(no_colour)
+            .padding(Padding::new(0, 1, 0, 0))
+            .title(prompt);
+        if !self.focused {
+            let inactive_border = if no_colour {
+                Style::default().add_modifier(ratatui::style::Modifier::DIM)
+            } else {
+                Style::default().fg(Color::Rgb(120, 120, 120))
+            };
+            block = block.border_style(inactive_border);
+        }
+        if close_button.is_some() {
+            block = block.title_top(Line::raw("[x]─").right_aligned());
+        }
+        let inner = block.inner(area);
+        let visible = usize::from(inner.height);
+        let selected = self.selected_result();
+        let mut offset = selected
+            .map_or(self.popup.offset, |selected| {
+                cursor_scroll(selected, self.popup.offset, visible)
+            })
+            .min(count.saturating_sub(visible));
+        let file_header = |offset: usize| {
+            if visible < 2 {
+                return None;
+            }
+            let local_rows = self.results.len();
+            self.nearby
+                .file_header_above(offset.checked_sub(local_rows)?)
+                .map(|index| local_rows + index)
+        };
+        let mut pinned_file = file_header(offset);
+        if pinned_file.is_some() && selected.is_some_and(|index| index == offset + visible - 1) {
+            offset += 1;
+            pinned_file = file_header(offset);
+        }
+        self.popup.offset = offset;
+        self.popup.pinned_file = pinned_file;
+        let lines = if count == 0 {
+            let message = if self.pending_until.is_some() {
+                "Searching…"
+            } else if !self.query.is_empty() {
+                "No matches"
+            } else {
+                ""
+            };
+            vec![Line::raw(message)]
+        } else {
+            if let Some(selected) = selected.filter(|&index| index < self.results.len()) {
+                block = block.title_bottom(
+                    Line::raw(format!(" {}/{} ", selected + 1, self.results.len())).right_aligned(),
+                );
+            }
+            let hint_style = if no_colour {
+                Style::default().add_modifier(ratatui::style::Modifier::DIM)
+            } else {
+                let gray = if dark { 191 } else { 80 };
+                Style::default().fg(Color::Rgb(gray, gray, gray))
+            };
+            let body_height = visible - usize::from(pinned_file.is_some());
+            pinned_file
+                .into_iter()
+                .chain((offset..count).take(body_height))
+                .filter_map(|index| {
+                    self.popup_line(
+                        index,
+                        selected == Some(index),
+                        text,
+                        usize::from(inner.width),
+                        no_colour,
+                        hint_style,
+                    )
+                })
+                .collect()
+        };
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        if self.focused && area.width > 2 && area.height > 0 {
+            frame.set_cursor_position((area.x + 1 + cursor as u16, area.y));
+        }
+    }
+
+    fn popup_line(
+        &self,
+        index: usize,
+        selected: bool,
+        text: &Text<'_>,
+        width: usize,
+        no_colour: bool,
+        hint_style: Style,
+    ) -> Option<Line<'static>> {
+        use crate::find_files::Row;
+        use ratatui::{style::Modifier, text::Span};
+
+        let marker = if selected { '›' } else { ' ' };
+        let result = |number: usize, digits: usize, line: &Line<'_>, hit| {
+            let prefix = format!("{marker} {number:>digits$}: ");
+            let available = width.saturating_sub(digits + 4);
+            let mut spans = vec![Span::raw(prefix)];
+            spans.extend(find_snippet(line, hit, available, no_colour));
+            Line::from(spans)
+        };
+        if let Some(&first) = self.results.get(index) {
+            let (row, start, end) = self.matches[first];
+            return Some(result(
+                row + 1,
+                text.lines.len().to_string().len(),
+                text.lines.get(row)?,
+                start..end,
+            ));
+        }
+        let index = index - self.results.len();
+        Some(match &self.nearby.state {
+            NearbyState::Idle | NearbyState::Running(_) => {
+                Line::styled(format!("{marker} … find nearby …"), hint_style)
+            }
+            NearbyState::Failed(error) => Line::raw(format!("Nearby search failed: {error}")),
+            NearbyState::Ready(rows) if rows.is_empty() => {
+                Line::styled("no nearby matches", hint_style)
+            }
+            NearbyState::Ready(rows) if !self.nearby.expanded => {
+                let count = rows.iter().filter(|row| matches!(row, Row::Hit(_))).count();
+                // A trailing notice marks matches omitted by the search limit.
+                let more = if matches!(rows.last(), Some(Row::Notice(_))) {
+                    "+"
+                } else {
+                    ""
+                };
+                Line::styled(format!("{marker} … nearby ({count}{more}) …"), hint_style)
+            }
+            NearbyState::Ready(rows) => match rows.get(index)? {
+                Row::File(label) => {
+                    let label = format!(" {label} ");
+                    let rule = "─".repeat(width.saturating_sub(Line::raw(label.as_str()).width()));
+                    let style = if no_colour {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Blue)
+                    };
+                    Line::from(vec![Span::styled(label, style), Span::raw(rule)])
+                }
+                Row::Hit(hit) => result(
+                    hit.line,
+                    hit.line.to_string().len(),
+                    &Line::raw(&hit.text),
+                    hit.columns.clone(),
+                ),
+                Row::Notice(message) => Line::raw(*message),
+            },
+        })
     }
 
     fn next(&mut self, forward: bool) -> Option<usize> {
@@ -3015,7 +3632,79 @@ impl Search {
                 style,
             );
         }
+        if area.width > 2 && self.nearby.selected.is_none() {
+            if let Some(row) = self
+                .selected_line()
+                .and_then(|row| row.checked_sub(scroll))
+                .filter(|&row| row < height)
+            {
+                let marker = if no_colour {
+                    Style::default()
+                } else {
+                    Style::default().fg(Color::Yellow)
+                };
+                frame.buffer_mut()[(area.x + 1, area.y + 1 + row as u16)]
+                    .set_symbol("›")
+                    .set_style(marker);
+            }
+        }
     }
+}
+
+fn find_snippet(
+    line: &Line<'_>,
+    hit: std::ops::Range<usize>,
+    width: usize,
+    no_colour: bool,
+) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::{style::Modifier, text::Span};
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let mut matched = Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    if !no_colour {
+        matched = matched.fg(Color::Yellow);
+    }
+    let content = line.to_string();
+    let start = if hit.end > width {
+        hit.start.saturating_sub(width / 3)
+    } else {
+        0
+    };
+    let mut spans = Vec::new();
+    let mut used = usize::from(start > 0 && width > 1);
+    if used > 0 {
+        spans.push(Span::raw("…"));
+    }
+    let tail = width > used + hit.len() && line.width() > start + width.saturating_sub(used);
+    let limit = width - usize::from(tail);
+    let mut column = 0;
+    for grapheme in content.graphemes(true) {
+        let before = column;
+        let cells = grapheme.width();
+        column += cells;
+        if column <= start {
+            continue;
+        }
+        if used + cells > limit {
+            break;
+        }
+        let style = if before < hit.end && column > hit.start {
+            matched
+        } else {
+            Style::default()
+        };
+        if let Some(span) = spans.last_mut().filter(|span| span.style == style) {
+            span.content.to_mut().push_str(grapheme);
+        } else {
+            spans.push(Span::styled(grapheme.to_owned(), style));
+        }
+        used += cells;
+    }
+    if tail {
+        spans.push(Span::raw("…"));
+    }
+    spans
 }
 
 fn cursor_scroll(cursor: usize, scroll: usize, height: usize) -> usize {
@@ -4313,16 +5002,29 @@ fn draw_scrollbar_markers(
         let start = offset * content_height / height;
         let end = (offset + 1) * content_height / height;
         let first = matches.partition_point(|&(row, _, _)| row < start);
-        if matches.get(first).is_some_and(|&(row, _, _)| row < end) {
-            buffer[(track.x, y)].set_style(search_style);
-        } else if let Some(markers) = changes {
-            for (rows, style) in markers.0.iter().zip(styles).rev() {
-                let first = rows.partition_point(|range| range.end <= start);
-                if rows.get(first).is_some_and(|range| range.start < end) {
-                    buffer[(track.x, y)].set_style(style);
-                    break;
-                }
+        let style = if matches.get(first).is_some_and(|&(row, _, _)| row < end) {
+            Some(search_style)
+        } else {
+            changes.and_then(|markers| {
+                markers
+                    .0
+                    .iter()
+                    .zip(styles)
+                    .rev()
+                    .find_map(|(rows, style)| {
+                        let first = rows.partition_point(|range| range.end <= start);
+                        rows.get(first)
+                            .is_some_and(|range| range.start < end)
+                            .then_some(style)
+                    })
+            })
+        };
+        if let Some(style) = style {
+            let cell = &mut buffer[(track.x, y)];
+            if cell.symbol() == "│" {
+                cell.set_symbol("▌");
             }
+            cell.set_style(style);
         }
     }
 }
@@ -5618,16 +6320,8 @@ mod tests {
         const CHILD: &str = "MDCAT_TEST_TERMINAL_PANIC_CHILD";
         if std::env::var_os(CHILD).is_some() {
             super::install_terminal_panic_hook();
-            if std::env::var_os("MDCAT_TEST_TERMINAL_PANIC_TTY").is_some() {
-                let _terminal = ratatui::try_init().unwrap();
-                crossterm::execute!(
-                    std::io::stdout(),
-                    crossterm::event::EnableMouseCapture,
-                    crossterm::event::EnableFocusChange,
-                    crossterm::event::EnableBracketedPaste
-                )
-                .unwrap();
-            }
+            let _terminal = std::env::var_os("MDCAT_TEST_TERMINAL_PANIC_TTY")
+                .map(|_| super::enter_terminal().unwrap());
             panic!("terminal cleanup test");
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -5801,7 +6495,7 @@ mod tests {
         use ratatui::{backend::TestBackend, layout::Rect, Terminal};
 
         let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
-        let track = Rect::new(18, 1, 1, 5);
+        let track = Rect::new(18, 1, 1, 6);
         terminal
             .draw(|frame| {
                 for y in track.y..track.bottom() {
@@ -5813,11 +6507,11 @@ mod tests {
                 draw_scrollbar_markers(
                     frame,
                     track,
-                    100_001,
+                    120_001,
                     Some(&crate::file_changes::MarkerRanges([
                         vec![0..1, 41_000..41_001],
                         vec![40_000..60_001],
-                        vec![100_000..100_001],
+                        vec![120_000..120_001],
                     ])),
                     &[(20_001, 3, 5), (41_000, 2, 4)],
                     true,
@@ -5828,13 +6522,16 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         let styles = change_marker_styles(true);
-        for (y, shade) in [(1, 0), (4, 1), (5, 2)] {
-            assert_eq!(buffer[(track.x, y)].symbol(), "│");
+        for (y, shade) in [(1, 0), (4, 1), (6, 2)] {
+            assert_eq!(buffer[(track.x, y)].symbol(), "▌");
             assert_eq!(buffer[(track.x, y)].fg, styles[shade].fg.unwrap());
         }
+        assert_eq!(buffer[(track.x, 2)].symbol(), "▌");
         assert_eq!(buffer[(track.x, 2)].fg, Color::Yellow);
         assert_eq!(buffer[(track.x, 3)].symbol(), "┃");
         assert_eq!(buffer[(track.x, 3)].fg, Color::Yellow);
+        assert_eq!(buffer[(track.x, 5)].symbol(), "│");
+        assert_eq!(buffer[(track.x, 5)].fg, Color::Gray);
     }
 
     #[test]
@@ -5930,6 +6627,9 @@ mod tests {
         };
         search.rebuild(&text);
         assert_eq!(search.matches, vec![(0, 3, 8), (0, 9, 14), (1, 8, 13)]);
+        assert_eq!(search.results, [0, 2]);
+        assert_eq!(search.select_result(0), Some(0));
+        assert_eq!(search.move_result(1), Some(1));
         assert_eq!(search.first_at_or_after(1), Some(1));
         assert_eq!(search.next(true), Some(0));
         assert_eq!(search.next(false), Some(1));
@@ -5941,10 +6641,133 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 2)].symbol(), "›");
+        assert_eq!(buffer[(1, 2)].fg, Color::Yellow);
+        assert_ne!(buffer[(1, 1)].symbol(), "›");
         assert_eq!(buffer[(5, 1)].bg, Color::Yellow);
         assert_eq!(buffer[(11, 1)].bg, Color::Yellow);
         assert_eq!(buffer[(10, 2)].bg, Color::Yellow);
         assert_ne!(buffer[(4, 1)].bg, Color::Yellow);
+    }
+
+    #[test]
+    fn find_snippet_keeps_a_match_beyond_the_start_of_a_long_line_visible() {
+        let line = Line::raw("界界界界界界界界界界 q8_0 rest");
+        let preview = Line::from(find_snippet(&line, 21..25, 12, false));
+        assert!(preview.to_string().starts_with('…'));
+        assert!(preview.width() <= 12);
+        assert!(preview
+            .spans
+            .iter()
+            .any(|span| span.content == "q8_0" && span.style.fg == Some(Color::Yellow)));
+    }
+
+    #[test]
+    fn nearby_result_selection_skips_file_headers_and_keeps_the_local_result() {
+        use crate::find_files::{Hit, Row, Scope};
+        let mut search = Search {
+            query: "needle".into(),
+            ..Search::default()
+        };
+        search.nearby.scope = Some(Scope {
+            source: "current.txt".into(),
+            project: None,
+        });
+        let text = Text::raw("one\nneedle");
+        search.rebuild(&text);
+        search.first_at_or_after(0);
+        let hit = |name: &str| {
+            Row::Hit(Hit {
+                path: std::sync::Arc::new(name.into()),
+                line: 42,
+                text: "needle".into(),
+                columns: 0..6,
+            })
+        };
+        search.nearby.state = NearbyState::Ready(vec![
+            Row::File("a.txt".into()),
+            hit("a.txt"),
+            Row::File("b.txt".into()),
+            hit("b.txt"),
+        ]);
+        assert_eq!(search.popup_rows(), 2);
+        assert_eq!(search.selected_result(), Some(0));
+        assert_eq!(
+            search
+                .popup_line(1, false, &text, 40, false, Style::default())
+                .unwrap()
+                .to_string()
+                .trim(),
+            "… nearby (2) …"
+        );
+        assert_eq!(search.move_result(1), None);
+        assert_eq!(search.popup_rows(), 5);
+        assert_eq!(search.selected_result(), Some(2));
+        assert_eq!(search.selected_line(), Some(1));
+        assert_eq!(search.nearby_hit().unwrap().line, 42);
+        assert_eq!(search.move_result(1), None);
+        assert_eq!(search.selected_result(), Some(4));
+        assert_eq!(search.move_result(-1), None);
+        assert_eq!(search.move_result(-1), Some(1));
+        assert!(search.nearby_hit().is_none());
+    }
+
+    #[test]
+    fn find_popup_pins_the_visible_filename_and_maps_clicks_to_hits() {
+        use crate::find_files::{Hit, Row, Scope};
+
+        let text = Text::raw("needle");
+        let mut search = Search {
+            query: "needle".into(),
+            ..Search::default()
+        };
+        search.nearby.scope = Some(Scope {
+            source: "current.txt".into(),
+            project: None,
+        });
+        search.nearby.expanded = true;
+        search.nearby.state = NearbyState::Ready(
+            ["first.txt", "second.txt"]
+                .into_iter()
+                .flat_map(|name| {
+                    std::iter::once(Row::File(name.into())).chain((1..=8).map(move |line| {
+                        Row::Hit(Hit {
+                            path: std::sync::Arc::new(name.into()),
+                            line,
+                            text: "needle".into(),
+                            columns: 0..6,
+                        })
+                    }))
+                })
+                .collect(),
+        );
+        search.rebuild(&text);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+        for (index, header, label) in [(7, 1, "first.txt"), (16, 10, "second.txt")] {
+            search.select_result(index);
+            terminal
+                .draw(|frame| search.draw_popup(frame, frame.area(), &text, false, true))
+                .unwrap();
+            assert_eq!(search.popup.pinned_file, Some(header));
+            assert_eq!(search.popup.offset, index - 2);
+            let area = search.popup.area;
+            let buffer = terminal.backend().buffer();
+            let heading: String = (area.x + 1..area.right() - 1)
+                .map(|column| buffer[(column, area.y + 1)].symbol())
+                .collect();
+            assert!(heading.starts_with(&format!(" {label} ─")));
+            assert_eq!(buffer[(area.x + 1, area.bottom() - 2)].symbol(), "›");
+            let click = |row| MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: area.x + 1,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert_eq!(search.popup.item_at(click(area.y + 1)), None);
+            assert_eq!(search.popup.item_at(click(area.y + 2)), Some(index - 2));
+            assert_eq!(search.popup.item_at(click(area.bottom() - 2)), Some(index));
+        }
     }
 
     #[test]
@@ -5983,32 +6806,36 @@ mod tests {
     }
 
     #[test]
-    fn short_searches_are_delayed_but_longer_ones_run_immediately() {
-        let text = Text::raw("ab abc 界界界");
-        let mut search = Search {
-            query: "ab".into(),
-            ..Default::default()
-        };
-        assert_eq!(search.schedule(&text), None);
-        assert!(search.pending_until.is_some());
-        assert!(search.matches.is_empty());
+    fn find_debounce_uses_the_current_query_length() {
+        use std::time::{Duration, Instant};
+
+        let text = Text::raw("ab abc 界界界界");
+        let mut search = Search::default();
+        let now = Instant::now();
+        for (index, (input, delay)) in
+            [("a", 2500), ("界界", 1000), ("abc", 250), ("界界界界", 100)]
+                .into_iter()
+                .enumerate()
+        {
+            search.input = input.into();
+            let edit_at = now + Duration::from_millis(index as u64 * 10);
+            search.input_changed(edit_at);
+            assert_eq!(
+                search.pending_until,
+                Some(edit_at + Duration::from_millis(delay))
+            );
+            assert!(search.matches.is_empty());
+        }
         assert_eq!(search.finish_pending(&text), Some(0));
-        assert_eq!(search.matches.len(), 2);
-        search.query = "abc".into();
-        assert_eq!(search.schedule(&text), Some(0));
-        assert!(search.pending_until.is_none());
         assert_eq!(search.matches.len(), 1);
-        search.query = "界界".into();
-        assert_eq!(search.schedule(&text), None);
-        assert!(search.pending_until.is_some());
-        search.query.clear();
-        assert_eq!(search.schedule(&text), None);
+        search.input.clear();
+        search.input_changed(now);
         assert!(search.pending_until.is_none());
         assert!(search.matches.is_empty());
-        assert!(search.footer(20).0.starts_with(" Find: "));
+        assert!(search.prompt(" Find: ", 20).0.starts_with(" Find: "));
         search.input = "his".into();
         search.cursor = search.input.len();
-        let (footer, cursor) = search.footer(20);
+        let (footer, cursor) = search.prompt(" Find: ", 20);
         assert_eq!(footer.chars().nth(cursor), Some(' '));
     }
 
@@ -6027,7 +6854,8 @@ mod tests {
             Line::raw("unrelated"),
             Line::raw(search.input.clone()),
         ]);
-        assert_eq!(search.input_changed(&text), Some(1));
+        search.input_changed(std::time::Instant::now());
+        assert_eq!(search.finish_pending(&text), Some(1));
     }
 
     #[test]
@@ -7087,6 +7915,16 @@ mod tests {
         assert_eq!(blame.path, document.path);
         assert_eq!(blame.source, document.source);
         assert_eq!(blame.title.as_deref(), Some("Blame: example.txt"));
+        assert_eq!(
+            git_shortcuts(&blame),
+            Some("Ctrl+B: back · Ctrl+H: history")
+        );
+        let history = document.open_history().unwrap();
+        assert_eq!(
+            git_shortcuts(&history),
+            Some("Ctrl+H: back · Ctrl+B: blame")
+        );
+        assert!(git_shortcuts(&history.open_history_diff().unwrap()).is_none());
         assert!(!blame.can_format());
         let syntax = two_face::syntax::extra_newlines();
         let settings = Settings {

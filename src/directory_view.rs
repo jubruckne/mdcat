@@ -1212,10 +1212,14 @@ impl DirectoryView {
         }
         Ok(())
     }
+    pub(crate) fn git_scope(&self) -> (&Path, &Path) {
+        (&self.root, &self.directory)
+    }
+
     pub fn footer(&self) -> Line<'static> {
         let bold = Style::default().add_modifier(Modifier::BOLD);
         Line::from(vec![
-            Span::raw(" f: "),
+            Span::raw(" Ctrl+H: history · f: "),
             Span::styled(
                 "all",
                 if self.changed_only || self.grep_query.is_some() {

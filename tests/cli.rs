@@ -124,11 +124,16 @@ mod cli {
         };
         assert!(interrupted, "Viewer did not draw a frame");
         assert_eq!(status.signal(), Some(signal_hook::consts::SIGINT));
-        for mode in [1000, 1002, 1003, 1004, 1006, 1015, 1049, 2004] {
+        let reset_position = |mode: u32| {
             let reset = format!("\x1b[?{mode}l");
-            assert!(terminal_output
+            terminal_output
                 .windows(reset.len())
-                .any(|bytes| bytes == reset.as_bytes()));
+                .position(|bytes| bytes == reset.as_bytes())
+                .unwrap_or_else(|| panic!("Viewer did not reset terminal mode {mode}"))
+        };
+        let left_alternate_screen = reset_position(1049);
+        for mode in [1000, 1002, 1003, 1004, 1006, 1015, 2004] {
+            assert!(left_alternate_screen < reset_position(mode));
         }
         assert!(terminal_output
             .windows(6)

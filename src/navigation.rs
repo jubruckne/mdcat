@@ -541,19 +541,37 @@ impl Document {
     }
 
     pub fn open_history(&self) -> Result<Self> {
-        if self.is_directory || self.image.is_some() || !self.path.is_file() {
-            bail!("History requires a tracked text file");
-        }
-        let root = self
-            .commits
-            .root
-            .as_ref()
-            .context("No Git repository for this file")?;
-        let view = crate::history_view::HistoryView::load(root, &self.path)?;
-        let mut next = Self::load_file(self.path.clone(), Default::default())?;
+        let (root, path) = if self.is_directory {
+            self.directory_view
+                .as_ref()
+                .context("No Git repository for this directory")?
+                .git_scope()
+        } else {
+            if self.image.is_some() || !self.path.is_file() {
+                bail!("History requires a tracked text file or a Git directory");
+            }
+            (
+                self.commits
+                    .root
+                    .as_deref()
+                    .context("No Git repository for this file")?,
+                self.path.as_path(),
+            )
+        };
+        let view = crate::history_view::HistoryView::load(root, path)?;
+        let mut next = if self.is_directory {
+            let mut next =
+                Self::from_source(path.join("history.md"), String::new(), Default::default())?;
+            next.path = path.to_owned();
+            next.commits = crate::git_links::GitLinks::new(Some(root.to_owned()));
+            next
+        } else {
+            Self::load_file(path.to_owned(), Default::default())?
+        };
         next.title = Some(format!(
-            "History: {}",
-            self.path.file_name().unwrap_or_default().to_string_lossy()
+            "History: {}{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            if self.is_directory { "/" } else { "" }
         ));
         next.json = None;
         next.diff = None;
@@ -563,19 +581,23 @@ impl Document {
 
     pub fn open_history_diff(&self) -> Result<Self> {
         let view = self.file_history.as_ref().context("No history view")?;
-        let mut next = Self::load_file(self.path.clone(), Default::default())?;
-        next.title = Some("History diff".into());
         // This is a generated comparison, not the working file's contents.
         // Match commit views so source-only actions cannot blame the patch text.
-        if let Some(root) = &self.commits.root {
-            next.path = root.join(".git/history comparison");
-        }
-        next.source = view.patch().to_owned();
-        next.input = next.source.clone();
+        let root = self
+            .commits
+            .root
+            .as_deref()
+            .context("No Git repository for this history")?;
+        let mut next = Self::from_source(
+            root.join(".git/history comparison"),
+            view.patch().to_owned(),
+            Default::default(),
+        )?;
+        next.title = Some("History diff".into());
+        next.environment = self.environment.clone();
         let mut diff = crate::diff_view::DiffView::parse(&next.source);
         diff.fold_all(false);
         next.diff = Some(diff);
-        next.json = None;
         next.language = Some("diff".into());
         Ok(next)
     }

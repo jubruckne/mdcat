@@ -312,6 +312,7 @@ pub(crate) struct Changes {
     bytes: Vec<Range<usize>>,
     pub(crate) added: usize,
     pub(crate) removed: usize,
+    pub(crate) in_head: bool,
     formatted_lines: Option<Vec<Range<usize>>>,
     ages: ChangeAges,
 }
@@ -447,6 +448,13 @@ impl Snapshot {
         metadata.len() == self.len && metadata.modified().is_ok_and(|time| time == self.modified)
     }
 
+    fn head_file(&self, head: &str) -> OsString {
+        let mut reference = OsString::from(head);
+        reference.push(":./");
+        reference.push(&self.relative);
+        reference
+    }
+
     fn formatted_rows(
         &self,
         changes: &Changes,
@@ -462,9 +470,7 @@ impl Snapshot {
             } else {
                 // Sorting includes and rewriting tokens can break source order. Run the
                 // same formatter on the Git baseline so formatter edits cancel out.
-                let mut reference = OsString::from(head);
-                reference.push(":./");
-                reference.push(&self.relative);
+                let reference = self.head_file(head);
                 let original = git(
                     &self.root,
                     &[OsStr::new("cat-file"), OsStr::new("blob"), &reference],
@@ -549,6 +555,15 @@ impl Snapshot {
         } else {
             Changes::default()
         };
+        if !untracked && head != "(initial)" {
+            let reference = self.head_file(head);
+            changes.in_head = git(
+                &self.root,
+                &[OsStr::new("cat-file"), OsStr::new("-t"), &reference],
+                &[],
+            )
+            .is_ok_and(|kind| kind.trim_ascii() == b"blob");
+        }
         if !changes.lines.is_empty() && (formatted.is_some() || age_seed.is_some()) {
             let source = match source.as_deref() {
                 Some(source) => source,
@@ -805,22 +820,31 @@ mod tests {
                 .snapshot
                 .read_changes(None, None)
                 .unwrap()
-                .lines
         };
-        assert!(changes(&path).is_empty());
+        let clean = changes(&path);
+        assert!(clean.in_head);
+        assert!(clean.lines.is_empty());
 
         fs::write(&path, "head\nstaged\nsame\nremove\nend\n").unwrap();
         git(root, &["add"], std::slice::from_ref(&file)).unwrap();
         fs::write(&path, "head\nstaged\nsame\nend\nfresh\n").unwrap();
-        assert_eq!(changes(&path), [1..2, 4..5]);
+        let tracked = changes(&path);
+        assert!(tracked.in_head);
+        assert_eq!(tracked.lines, [1..2, 4..5]);
 
         let added = root.join("new [file].txt");
         fs::write(&added, "one\ntwo").unwrap();
-        assert_eq!(changes(&added), Vec::from([0..2]));
+        let untracked = changes(&added);
+        assert!(!untracked.in_head);
+        assert_eq!(untracked.lines, Vec::from([0..2]));
+        git(root, &["add"], &[added.clone()]).unwrap();
+        assert!(!changes(&added).in_head);
         let ignored = root.join("ignored.txt");
         fs::write(&ignored, "ignore me\n").unwrap();
         fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
-        assert!(changes(&ignored).is_empty());
+        let ignored = changes(&ignored);
+        assert!(!ignored.in_head);
+        assert!(ignored.lines.is_empty());
     }
 
     #[test]
