@@ -181,6 +181,7 @@ pub fn run(
     no_colour: bool,
     model: Option<mdcat::args::QueryModel>,
 ) -> Result<()> {
+    let no_colour = no_colour || crossterm::style::Colored::ansi_color_disabled();
     let working_directory = std::env::current_dir()?;
     let (mut document, initial_line) = if let Some(source) = piped_source {
         (
@@ -233,7 +234,6 @@ pub fn run(
         let mut highlighted_changes = None;
         let mut rendered_source_rows = Vec::new();
         let mut displayed_row_order = Vec::new();
-        let colour_file_changes = !no_colour && !crossterm::style::Colored::ansi_color_disabled();
         let mut table_bounds = Vec::new();
         let mut table_rows = Vec::new();
         let mut markdown_table_bounds = Vec::new();
@@ -757,37 +757,30 @@ pub fn run(
             let show_working_tree_status = document.shows_working_tree_status();
             if show_working_tree_status && highlighted_changes.is_none() {
                 let formatted = document.is_formatted();
-                if let Some(changes) = &mut document.file_changes {
-                    file_changes_worker.poll(changes, formatted.then_some(document.input.as_str()));
-                }
-                if let Some((changes, lines)) = document
+                document.poll_file_changes(&mut file_changes_worker, !no_colour);
+                if let Some(mut rows) = document
                     .file_changes
                     .as_ref()
                     .and_then(crate::file_changes::FileChanges::changes)
-                    .and_then(|changes| Some((changes, changes.display_lines(formatted)?)))
-                {
-                    let rows = if document.json.is_some() {
-                        crate::file_changes::project(
-                            &changes.bytes,
-                            rendered_source_rows.iter().cloned(),
+                    .and_then(|changes| {
+                        changes.markers(
+                            formatted,
+                            document.json.as_ref().map(|_| document.source.as_str()),
                         )
-                    } else if document.language.is_some() {
-                        lines.to_vec()
-                    } else {
-                        crate::file_changes::project(lines, rendered_source_rows.iter().cloned())
-                    };
-                    highlighted_changes =
-                        Some(if displayed_row_order.is_empty() || rows.is_empty() {
-                            rows
-                        } else {
-                            crate::file_changes::project(
-                                &rows,
-                                displayed_row_order
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(index, &source)| (source..source + 1, index..index + 1)),
-                            )
-                        });
+                    })
+                {
+                    if document.json.is_some() || document.language.is_none() {
+                        rows = rows.project(rendered_source_rows.iter().cloned());
+                    }
+                    if !displayed_row_order.is_empty() {
+                        rows = rows.project(
+                            displayed_row_order
+                                .iter()
+                                .enumerate()
+                                .map(|(index, &source)| (source..source + 1, index..index + 1)),
+                        );
+                    }
+                    highlighted_changes = Some(rows);
                 }
             }
             if !query.open && !response.visible && link_picker.is_none() {
@@ -934,7 +927,7 @@ pub fn run(
                 if show_working_tree_status {
                     if let Some(summary) = document.file_changes.as_ref()
                         .and_then(crate::file_changes::FileChanges::changes)
-                        .and_then(|changes| file_change_title(changes, colour_file_changes, settings.theme.is_dark))
+                        .and_then(|changes| file_change_title(changes, !no_colour, settings.theme.is_dark))
                         .filter(|summary| summary.width() + Line::raw(title.as_str()).width() + 4 < usize::from(area.width))
                     {
                         block = block.title_top(summary);
@@ -944,15 +937,15 @@ pub fn run(
 
                 if hover_allowed {
                     if let Some(mouse) = mouse_position.filter(|&(_, row)| pinned_mouse_row(row).is_none()) {
-                        crate::table_chart::highlight_hover(frame, table_body_area, table_body_scroll, &table_bounds, &table_rows, mouse, no_colour || crossterm::style::Colored::ansi_color_disabled(), settings.theme.is_dark);
+                        crate::table_chart::highlight_hover(frame, table_body_area, table_body_scroll, &table_bounds, &table_rows, mouse, no_colour, settings.theme.is_dark);
                     }
                 }
 
-                draw_source_line_highlight(frame, area, scroll, highlighted_row, no_colour || crossterm::style::Colored::ansi_color_disabled(), settings.theme.is_dark);
+                draw_source_line_highlight(frame, area, scroll, highlighted_row, no_colour, settings.theme.is_dark);
 
                 draw_scope_hint(frame, area, scroll, hovered_scope, no_colour);
                 if let Some(rows) = &highlighted_changes {
-                    draw_file_changes(frame, table_body_area, table_body_scroll, rows, colour_file_changes, settings.theme.is_dark);
+                    draw_file_changes(frame, table_body_area, table_body_scroll, rows, !no_colour, settings.theme.is_dark);
                 }
 
                 if let (Some(view), Some(picker), Some(source)) =
@@ -1003,7 +996,7 @@ pub fn run(
                     frame.buffer_mut().set_style(*rect, Style::default().add_modifier(ratatui::style::Modifier::UNDERLINED));
                 }
                 if let Some(blame) = &document.blame {
-                    let style = if no_colour || crossterm::style::Colored::ansi_color_disabled() {
+                    let style = if no_colour {
                         Style::default().add_modifier(ratatui::style::Modifier::BOLD)
                     } else {
                         Style::default().bg(if settings.theme.is_dark {
@@ -1035,7 +1028,7 @@ pub fn run(
                     frame,
                     table_body_area,
                     table_body_scroll,
-                    no_colour || crossterm::style::Colored::ansi_color_disabled(),
+                    no_colour,
                 );
                 selection.highlight(frame, &text, selection_area, selection_scroll);
                 if let Some(header) = pinned_header.and_then(|row| text.lines.get(row)) {
@@ -1047,11 +1040,11 @@ pub fn run(
                     frame.render_widget(Paragraph::new(Text::from(text.lines[first..first + lines].to_vec())), rect);
                     if let Some(rows) = &highlighted_changes {
                         let header = ratatui::layout::Rect::new(area.x, area.y, area.width, lines as u16 + 2);
-                        draw_file_changes(frame, header, first, rows, colour_file_changes, settings.theme.is_dark);
+                        draw_file_changes(frame, header, first, rows, !no_colour, settings.theme.is_dark);
                     }
                     if hover_allowed {
                         if let Some(mouse) = mouse_position {
-                            crate::table_chart::highlight_pinned(frame, area, table_body_scroll, &table_bounds, (first, lines), mouse, no_colour || crossterm::style::Colored::ansi_color_disabled(), settings.theme.is_dark);
+                            crate::table_chart::highlight_pinned(frame, area, table_body_scroll, &table_bounds, (first, lines), mouse, no_colour, settings.theme.is_dark);
                         }
                     }
                 }
@@ -1124,7 +1117,7 @@ pub fn run(
                         zero_match_notice_style(
                             started.elapsed(),
                             background,
-                            no_colour || crossterm::style::Colored::ansi_color_disabled(),
+                            no_colour,
                         )
                     } else {
                         Style::default()
@@ -1184,17 +1177,18 @@ pub fn run(
                             Style::default().fg(Color::Rgb(180, 180, 180))
                         });
                     frame.render_stateful_widget(scrollbar, track, &mut state);
-                    if let Some(rows) = highlighted_changes.as_deref().filter(|_| colour_file_changes) {
-                        draw_scrollbar_changes(frame, track, content_height, rows, settings.theme.is_dark);
-                    }
+                    draw_scrollbar_markers(
+                        frame, track, content_height, highlighted_changes.as_ref(),
+                        &search.matches, !no_colour, settings.theme.is_dark,
+                    );
                 }
                 if let Some(definition) = frozen_definition.as_deref() {
                     draw_frozen_scope(frame, area, definition, no_colour);
                 }
-                code_hover.draw(frame, area, settings, no_colour || crossterm::style::Colored::ansi_color_disabled());
+                code_hover.draw(frame, area, settings, no_colour);
                 if hover_allowed {
                     if let Some(tensor)=document.tensor.as_ref() {
-                        tensor.draw_hover(frame,area,settings.theme.is_dark,no_colour || crossterm::style::Colored::ansi_color_disabled());
+                        tensor.draw_hover(frame,area,settings.theme.is_dark,no_colour);
                     }
                 }
                 if hover_allowed && hovered.is_none() && !code_hover.visible() && !document.has_inline_gguf_metadata() && document.tensor.is_none() {
@@ -1202,11 +1196,10 @@ pub fn run(
                         let is_pinned = pinned_mouse_row(mouse.1).is_some();
                         let chart_scroll = if is_pinned { table_pin.unwrap().0 } else { table_body_scroll };
                         let chart_area = if is_pinned { area } else { table_body_area };
-                        let uncoloured = no_colour || crossterm::style::Colored::ansi_color_disabled();
-                        if !crate::table_chart::draw_column_aligned(frame, chart_area, chart_scroll, table_body_area, table_body_scroll, &text, &table_bounds, &table_rows, mouse, uncoloured) {
-                            crate::table_chart::highlight_all_chart_rows(frame, table_body_area, table_body_scroll, &text, &table_bounds, &table_rows, chart_area, chart_scroll, mouse, uncoloured);
-                            crate::table_chart::draw(frame, chart_area, chart_scroll, &text, &table_bounds, &table_rows, mouse, uncoloured);
-                            crate::table_chart::highlight_row_chart_headers(frame, area, table_body_area, table_body_scroll, table_pin, &text, &table_bounds, &table_rows, chart_area, chart_scroll, mouse, uncoloured);
+                        if !crate::table_chart::draw_column_aligned(frame, chart_area, chart_scroll, table_body_area, table_body_scroll, &text, &table_bounds, &table_rows, mouse, no_colour) {
+                            crate::table_chart::highlight_all_chart_rows(frame, table_body_area, table_body_scroll, &text, &table_bounds, &table_rows, chart_area, chart_scroll, mouse, no_colour);
+                            crate::table_chart::draw(frame, chart_area, chart_scroll, &text, &table_bounds, &table_rows, mouse, no_colour);
+                            crate::table_chart::highlight_row_chart_headers(frame, area, table_body_area, table_body_scroll, table_pin, &text, &table_bounds, &table_rows, chart_area, chart_scroll, mouse, no_colour);
                         }
                     }
                 }
@@ -3003,8 +2996,12 @@ impl Search {
         } else {
             Style::default().fg(Color::Black).bg(Color::Yellow)
         };
-        for &(line, start, end) in &self.matches {
-            if line < scroll || line >= scroll + height || start >= width {
+        let first = self.matches.partition_point(|&(line, _, _)| line < scroll);
+        for &(line, start, end) in self.matches[first..]
+            .iter()
+            .take_while(|&&(line, _, _)| line < scroll + height)
+        {
+            if start >= width {
                 continue;
             }
             let end = end.min(width);
@@ -4262,48 +4259,52 @@ fn draw_file_changes(
     frame: &mut ratatui::Frame<'_>,
     area: ratatui::layout::Rect,
     scroll: usize,
-    rows: &[std::ops::Range<usize>],
+    markers: &crate::file_changes::MarkerRanges,
     colour: bool,
     dark: bool,
 ) {
     if area.width < 3 || area.height < 3 {
         return;
     }
-    let style = if colour {
-        Style {
-            fg: crate::diff_view::after_style(dark).fg,
-            ..Style::default()
-        }
+    let styles = if colour {
+        change_marker_styles(dark)
     } else {
-        Style::default()
+        [Style::default(); 3]
     };
     let end = scroll + usize::from(area.height.saturating_sub(2));
-    let first = rows.partition_point(|range| range.end <= scroll);
     let buffer = frame.buffer_mut();
-    for range in rows[first..].iter().take_while(|range| range.start < end) {
-        let start = range.start.max(scroll);
-        let stop = range.end.min(end);
-        for row in start..stop {
-            buffer[(area.x + 1, area.y + 1 + (row - scroll) as u16)]
-                .set_symbol("▌")
-                .set_style(style);
+    for (rows, style) in markers.0.iter().zip(styles) {
+        let first = rows.partition_point(|range| range.end <= scroll);
+        for range in rows[first..].iter().take_while(|range| range.start < end) {
+            let start = range.start.max(scroll);
+            let stop = range.end.min(end);
+            for row in start..stop {
+                buffer[(area.x + 1, area.y + 1 + (row - scroll) as u16)]
+                    .set_symbol("▌")
+                    .set_style(style);
+            }
         }
     }
 }
 
-fn draw_scrollbar_changes(
+fn draw_scrollbar_markers(
     frame: &mut ratatui::Frame<'_>,
     track: ratatui::layout::Rect,
     content_height: usize,
-    rows: &[std::ops::Range<usize>],
+    markers: Option<&crate::file_changes::MarkerRanges>,
+    matches: &[(usize, usize, usize)],
+    colour: bool,
     dark: bool,
 ) {
-    if rows.is_empty() {
+    let changes = markers.filter(|markers| colour && markers.0.iter().any(|rows| !rows.is_empty()));
+    if matches.is_empty() && changes.is_none() {
         return;
     }
-    let style = Style {
-        fg: crate::diff_view::after_style(dark).fg,
-        ..Style::default()
+    let styles = change_marker_styles(dark);
+    let search_style = if colour {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default().add_modifier(ratatui::style::Modifier::REVERSED)
     };
     let height = usize::from(track.height);
     let buffer = frame.buffer_mut();
@@ -4311,11 +4312,35 @@ fn draw_scrollbar_changes(
         // Each cell represents a range of rendered rows across the whole file.
         let start = offset * content_height / height;
         let end = (offset + 1) * content_height / height;
-        let first = rows.partition_point(|range| range.end <= start);
-        if rows.get(first).is_some_and(|range| range.start < end) {
-            buffer[(track.x, y)].set_style(style);
+        let first = matches.partition_point(|&(row, _, _)| row < start);
+        if matches.get(first).is_some_and(|&(row, _, _)| row < end) {
+            buffer[(track.x, y)].set_style(search_style);
+        } else if let Some(markers) = changes {
+            for (rows, style) in markers.0.iter().zip(styles).rev() {
+                let first = rows.partition_point(|range| range.end <= start);
+                if rows.get(first).is_some_and(|range| range.start < end) {
+                    buffer[(track.x, y)].set_style(style);
+                    break;
+                }
+            }
         }
     }
+}
+
+fn change_marker_styles(dark: bool) -> [Style; 3] {
+    let (oldest, middle) = if dark {
+        (Color::Rgb(105, 130, 73), Color::Rgb(146, 171, 100))
+    } else {
+        (Color::Rgb(61, 77, 55), Color::Rgb(54, 91, 47))
+    };
+    [
+        Style::default().fg(oldest),
+        Style::default().fg(middle),
+        Style {
+            fg: crate::diff_view::after_style(dark).fg,
+            ..Style::default()
+        },
+    ]
 }
 
 fn file_change_title(
@@ -5737,6 +5762,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
         let area = Rect::new(2, 1, 16, 5);
         let syntax = Style::default().fg(Color::Blue).bg(Color::Yellow);
+        let markers = crate::file_changes::MarkerRanges([vec![0..2], vec![], vec![3..5, 6..9]]);
         for (colour, dark) in [(true, true), (true, false), (false, true)] {
             terminal
                 .draw(|frame| {
@@ -5745,17 +5771,17 @@ mod tests {
                             .block(document_block("file", 1, 3, false, true)),
                         area,
                     );
-                    draw_file_changes(frame, area, 1, &[0..2, 3..5, 6..9], colour, dark);
+                    draw_file_changes(frame, area, 1, &markers, colour, dark);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            for y in [2, 4] {
+            for (y, shade) in [(2, 0), (4, 2)] {
                 assert_eq!(buffer[(2, y)].symbol(), "│");
                 assert_eq!(buffer[(3, y)].symbol(), "▌");
                 assert_eq!(
                     buffer[(3, y)].fg,
                     if colour {
-                        crate::diff_view::after_style(dark).fg.unwrap()
+                        change_marker_styles(dark)[shade].fg.unwrap()
                     } else {
                         Color::Reset
                     }
@@ -5771,7 +5797,7 @@ mod tests {
     }
 
     #[test]
-    fn scrollbar_changes_mark_positions_across_the_file_and_keep_the_thumb() {
+    fn scrollbar_find_hits_override_age_shades_and_keep_the_thumb() {
         use ratatui::{backend::TestBackend, layout::Rect, Terminal};
 
         let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
@@ -5784,25 +5810,31 @@ mod tests {
                         .set_symbol(symbol)
                         .set_style(Style::default().fg(Color::Gray));
                 }
-                draw_scrollbar_changes(
+                draw_scrollbar_markers(
                     frame,
                     track,
                     100_001,
-                    &[0..1, 40_000..60_001, 100_000..100_001],
+                    Some(&crate::file_changes::MarkerRanges([
+                        vec![0..1, 41_000..41_001],
+                        vec![40_000..60_001],
+                        vec![100_000..100_001],
+                    ])),
+                    &[(20_001, 3, 5), (41_000, 2, 4)],
+                    true,
                     true,
                 );
             })
             .unwrap();
 
         let buffer = terminal.backend().buffer();
-        let green = crate::diff_view::after_style(true).fg.unwrap();
-        for y in [1, 4, 5] {
+        let styles = change_marker_styles(true);
+        for (y, shade) in [(1, 0), (4, 1), (5, 2)] {
             assert_eq!(buffer[(track.x, y)].symbol(), "│");
-            assert_eq!(buffer[(track.x, y)].fg, green);
+            assert_eq!(buffer[(track.x, y)].fg, styles[shade].fg.unwrap());
         }
-        assert_eq!(buffer[(track.x, 2)].fg, Color::Gray);
+        assert_eq!(buffer[(track.x, 2)].fg, Color::Yellow);
         assert_eq!(buffer[(track.x, 3)].symbol(), "┃");
-        assert_eq!(buffer[(track.x, 3)].fg, green);
+        assert_eq!(buffer[(track.x, 3)].fg, Color::Yellow);
     }
 
     #[test]

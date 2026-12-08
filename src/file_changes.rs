@@ -1,11 +1,16 @@
 //! Working-tree line changes for an open source file.
 
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::{self, Metadata},
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -40,6 +45,121 @@ pub(crate) fn project(
         }
     }
     projected
+}
+
+/// Marker ranges ordered from the oldest shade to the newest shade.
+#[derive(Clone, Default)]
+pub(crate) struct MarkerRanges(pub(crate) [Vec<Range<usize>>; 3]);
+
+impl MarkerRanges {
+    fn newest(ranges: &[Range<usize>]) -> Self {
+        Self([Vec::new(), Vec::new(), ranges.to_vec()])
+    }
+
+    pub(crate) fn project(
+        &self,
+        rows: impl Iterator<Item = (Range<usize>, Range<usize>)> + Clone,
+    ) -> Self {
+        Self(std::array::from_fn(|shade| {
+            project(&self.0[shade], rows.clone())
+        }))
+    }
+}
+
+#[derive(Clone, Default)]
+struct ChangeAges {
+    source: Option<Arc<LineAges>>,
+    formatted: Option<Arc<LineAges>>,
+}
+
+struct LineAges {
+    signatures: Vec<u64>,
+    changed: Vec<(usize, Instant)>,
+    buckets: MarkerRanges,
+}
+
+impl LineAges {
+    fn observe(
+        source: &str,
+        ranges: &[Range<usize>],
+        seen: Instant,
+        previous: Option<&Self>,
+    ) -> Self {
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        let signatures: Vec<_> = source.lines().map(|line| hasher.hash_one(line)).collect();
+        let mut changed: Vec<_> = ranges
+            .iter()
+            .cloned()
+            .flatten()
+            .filter(|&row| row < signatures.len())
+            .map(|row| (row, seen))
+            .collect();
+        if let Some(previous) = previous {
+            let mut retain = |old: Range<usize>, new: Range<usize>| {
+                let first = changed.partition_point(|&(row, _)| row < new.start);
+                for (row, seen) in changed[first..]
+                    .iter_mut()
+                    .take_while(|(row, _)| *row < new.end)
+                {
+                    let old_row = old.start + (*row - new.start);
+                    if let Ok(index) = previous
+                        .changed
+                        .binary_search_by_key(&old_row, |&(row, _)| row)
+                    {
+                        *seen = previous.changed[index].1;
+                    }
+                }
+            };
+            if previous.signatures == signatures {
+                retain(0..signatures.len(), 0..signatures.len());
+            } else {
+                let ops = similar::capture_diff_slices_deadline(
+                    similar::Algorithm::Patience,
+                    &previous.signatures,
+                    &signatures,
+                    Some(Instant::now() + Duration::from_millis(100)),
+                );
+                for op in ops.iter().filter(|op| op.tag() == similar::DiffTag::Equal) {
+                    retain(op.old_range(), op.new_range());
+                }
+            }
+        }
+        let buckets = Self::buckets(&changed);
+        Self {
+            signatures,
+            changed,
+            buckets,
+        }
+    }
+
+    fn buckets(changed: &[(usize, Instant)]) -> MarkerRanges {
+        let Some(oldest) = changed.iter().map(|&(_, seen)| seen).min() else {
+            return MarkerRanges::default();
+        };
+        let newest = changed
+            .iter()
+            .map(|&(_, seen)| seen)
+            .max()
+            .unwrap_or(oldest);
+        let span = newest.duration_since(oldest).as_nanos();
+        let mut buckets = MarkerRanges::default();
+        for &(row, seen) in changed {
+            // Choose the closest of the oldest, midpoint, and newest timestamps.
+            let shade = if span == 0 {
+                2
+            } else {
+                let offset = seen.duration_since(oldest).as_nanos();
+                ((4 * offset + span) / (2 * span)) as usize
+            };
+            let ranges = &mut buckets.0[shade];
+            if let Some(last) = ranges.last_mut().filter(|last| last.end == row) {
+                last.end += 1;
+            } else {
+                ranges.push(row..row + 1);
+            }
+        }
+        buckets
+    }
 }
 
 #[derive(Default)]
@@ -157,6 +277,7 @@ struct Snapshot {
 
 pub(crate) struct FileChanges {
     snapshot: Snapshot,
+    observed: Instant,
     changes: Option<Changes>,
 }
 
@@ -170,6 +291,7 @@ impl FileChanges {
                 modified: metadata.modified().ok()?,
                 json,
             },
+            observed: Instant::now(),
             changes: None,
         })
     }
@@ -186,32 +308,80 @@ impl FileChanges {
 
 #[derive(Default)]
 pub(crate) struct Changes {
-    pub(crate) lines: Vec<Range<usize>>,
-    pub(crate) bytes: Vec<Range<usize>>,
+    lines: Vec<Range<usize>>,
+    bytes: Vec<Range<usize>>,
     pub(crate) added: usize,
     pub(crate) removed: usize,
     formatted_lines: Option<Vec<Range<usize>>>,
+    ages: ChangeAges,
 }
 
 impl Changes {
-    pub(crate) fn display_lines(&self, formatted: bool) -> Option<&[Range<usize>]> {
+    fn display_lines(&self, formatted: bool) -> Option<&[Range<usize>]> {
         if formatted && !self.lines.is_empty() {
             self.formatted_lines.as_deref()
         } else {
             Some(&self.lines)
         }
     }
+
+    pub(crate) fn markers(
+        &self,
+        formatted: bool,
+        json_source: Option<&str>,
+    ) -> Option<MarkerRanges> {
+        let lines = self.display_lines(formatted)?;
+        let ages = if formatted {
+            &self.ages.formatted
+        } else {
+            &self.ages.source
+        };
+        let Some(ages) = ages else {
+            return Some(MarkerRanges::newest(if json_source.is_some() {
+                &self.bytes
+            } else {
+                lines
+            }));
+        };
+        let mut buckets = ages.buckets.clone();
+        if let Some(source) = json_source {
+            // JSON rows use byte ranges for individual fields. Restrict each age
+            // bucket to the changed fields that intersect its source lines.
+            let starts = line_starts(source);
+            for bucket in &mut buckets.0 {
+                *bucket = bucket
+                    .iter()
+                    .flat_map(|lines| {
+                        let start = starts[lines.start];
+                        let end = starts.get(lines.end).copied().unwrap_or(source.len());
+                        let first = self.bytes.partition_point(|range| range.end <= start);
+                        self.bytes[first..]
+                            .iter()
+                            .take_while(move |range| range.start < end)
+                            .map(move |range| range.start.max(start)..range.end.min(end))
+                    })
+                    .collect();
+            }
+        }
+        Some(buckets)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Worker {
-    pending: Option<Receiver<(Snapshot, Changes)>>,
+    pending: Option<Receiver<(Snapshot, Option<Changes>)>>,
+    ages: HashMap<PathBuf, ChangeAges>,
 }
 
 impl Worker {
     /// Only run one Git job at a time. If the user navigates away while it is
     /// running, the next poll schedules the current file instead of queuing it.
-    pub(crate) fn poll(&mut self, file: &mut FileChanges, formatted: Option<&str>) {
+    pub(crate) fn poll(
+        &mut self,
+        file: &mut FileChanges,
+        formatted: Option<&str>,
+        track_age: bool,
+    ) {
         let ready = |changes: &Changes| changes.display_lines(formatted.is_some()).is_some();
         if file.changes.as_ref().is_some_and(ready) {
             return;
@@ -223,7 +393,16 @@ impl Worker {
             }
             self.pending = None;
             if let Ok((snapshot, changes)) = result {
+                if let Some(changes) = changes.as_ref().filter(|_| track_age) {
+                    let path = snapshot.root.join(&snapshot.relative);
+                    if changes.lines.is_empty() {
+                        self.ages.remove(&path);
+                    } else if changes.ages.source.is_some() {
+                        self.ages.insert(path, changes.ages.clone());
+                    }
+                }
                 if snapshot == file.snapshot {
+                    let changes = changes.unwrap_or_default();
                     let done = ready(&changes);
                     file.changes = Some(changes);
                     if done {
@@ -235,13 +414,18 @@ impl Worker {
 
         let snapshot = file.snapshot.clone();
         let formatted = formatted.map(str::to_owned);
+        let age_seed = track_age.then(|| {
+            let path = snapshot.root.join(&snapshot.relative);
+            (
+                file.observed,
+                self.ages.get(&path).cloned().unwrap_or_default(),
+            )
+        });
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new().name("mdcat-file-changes".into());
         if worker
             .spawn(move || {
-                let changes = snapshot
-                    .read_changes(formatted.as_deref())
-                    .unwrap_or_default();
+                let changes = snapshot.read_changes(formatted.as_deref(), age_seed);
                 let _ = sender.send((snapshot, changes));
             })
             .is_ok()
@@ -266,13 +450,12 @@ impl Snapshot {
     fn formatted_rows(
         &self,
         changes: &Changes,
+        source: &str,
         input: &str,
         head: &str,
     ) -> Option<Vec<Range<usize>>> {
-        let path = self.root.join(&self.relative);
-        let source = fs::read_to_string(&path).ok()?;
         Some(
-            if let Some(rows) = project_formatted_lines(&changes.lines, &source, input) {
+            if let Some(rows) = project_formatted_lines(&changes.lines, source, input) {
                 rows
             } else if changes.removed == 0 && changes.added == source.lines().count() {
                 formatted_diff_rows("", input)
@@ -295,7 +478,11 @@ impl Snapshot {
         )
     }
 
-    fn read_changes(&self, formatted: Option<&str>) -> Option<Changes> {
+    fn read_changes(
+        &self,
+        formatted: Option<&str>,
+        age_seed: Option<(Instant, ChangeAges)>,
+    ) -> Option<Changes> {
         let path = self.root.join(&self.relative);
         if !self.matches(&path) {
             return None;
@@ -323,14 +510,15 @@ impl Snapshot {
             .find_map(|entry| entry.strip_prefix(b"# branch.oid "))
             .and_then(|oid| std::str::from_utf8(oid).ok())
             .unwrap_or("HEAD");
+        let mut source = None;
         let mut changes = if untracked || (head == "(initial)" && tracked_changes) {
-            let source = fs::read_to_string(&path).ok()?;
-            let added = source.lines().count();
+            let text = source.insert(fs::read_to_string(&path).ok()?);
+            let added = text.lines().count();
             Changes {
                 added,
                 lines: (added > 0).then_some(0..added).into_iter().collect(),
-                bytes: (self.json && !source.is_empty())
-                    .then_some(0..source.len())
+                bytes: (self.json && !text.is_empty())
+                    .then_some(0..text.len())
                     .into_iter()
                     .collect(),
                 ..Changes::default()
@@ -354,20 +542,41 @@ impl Snapshot {
                 paths,
             )
             .ok()?;
-            let source = if self.json {
-                Some(fs::read_to_string(&path).ok()?)
-            } else {
-                None
-            };
+            if self.json {
+                source = Some(fs::read_to_string(&path).ok()?);
+            }
             patch_changes(&patch, source.as_deref())
         } else {
             Changes::default()
         };
-        if let Some(input) = formatted.filter(|_| !changes.lines.is_empty()) {
-            changes.formatted_lines = Some(
-                self.formatted_rows(&changes, input, head)
-                    .unwrap_or_default(),
-            );
+        if !changes.lines.is_empty() && (formatted.is_some() || age_seed.is_some()) {
+            let source = match source.as_deref() {
+                Some(source) => source,
+                None => source.insert(fs::read_to_string(&path).ok()?),
+            };
+            if let Some(input) = formatted {
+                changes.formatted_lines = Some(
+                    self.formatted_rows(&changes, source, input, head)
+                        .unwrap_or_default(),
+                );
+            }
+            if let Some((observed, previous)) = age_seed {
+                changes.ages.source = Some(Arc::new(LineAges::observe(
+                    source,
+                    &changes.lines,
+                    observed,
+                    previous.source.as_deref(),
+                )));
+                changes.ages.formatted = match formatted.zip(changes.formatted_lines.as_deref()) {
+                    Some((input, lines)) => Some(Arc::new(LineAges::observe(
+                        input,
+                        lines,
+                        observed,
+                        previous.formatted.as_deref(),
+                    ))),
+                    None => previous.formatted,
+                };
+            }
         }
         self.matches(&path).then_some(changes)
     }
@@ -536,6 +745,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn line_ages_survive_insertions_and_restart_when_a_line_is_edited() {
+        let start = Instant::now();
+        let first = LineAges::observe("same\nearly edit\nsame again\n", &[1..2], start, None);
+        assert_eq!(first.buckets.0, [vec![], vec![], vec![1..2]]);
+
+        let second_seen = start + Duration::from_secs(10);
+        let second = LineAges::observe(
+            "same\nearly edit\nmiddle edit\nsame again\n",
+            &[1..3],
+            second_seen,
+            Some(&first),
+        );
+        let third_seen = start + Duration::from_secs(20);
+        let third = LineAges::observe(
+            "new edit\nsame\nearly edit\nmiddle edit\nsame again\n",
+            &[0..1, 2..4],
+            third_seen,
+            Some(&second),
+        );
+        assert_eq!(third.buckets.0, [vec![2..3], vec![3..4], vec![0..1]]);
+
+        let revised = LineAges::observe(
+            "new edit\nsame\nrevised edit\nmiddle edit\nsame again\n",
+            &[0..1, 2..4],
+            third_seen + Duration::from_secs(10),
+            Some(&third),
+        );
+        assert_eq!(revised.buckets.0, [vec![3..4], vec![0..1], vec![2..3]]);
+    }
+
+    #[test]
     fn working_tree_highlights_staged_and_unstaged_additions_but_skips_deletions() {
         let (dir, _) = crate::git_links::tests::repository();
         let root = dir.path();
@@ -563,7 +803,7 @@ mod tests {
             FileChanges::new(path, root, &fs::metadata(path).unwrap(), false)
                 .unwrap()
                 .snapshot
-                .read_changes(None)
+                .read_changes(None, None)
                 .unwrap()
                 .lines
         };

@@ -12,6 +12,7 @@ pub struct Document {
     pub source: String,
     pub input: String,
     unformatted_input: Option<String>,
+    formatted_input: Option<String>,
     literal_source: bool,
     pub environment: Environment,
     pub language: Option<String>,
@@ -207,6 +208,7 @@ impl Document {
                 source: String::new(),
                 input: String::new(),
                 unformatted_input: None,
+                formatted_input: None,
                 literal_source: false,
                 blame: None,
                 file_history: None,
@@ -380,6 +382,7 @@ impl Document {
         };
         Ok(Self {
             unformatted_input,
+            formatted_input: None,
             literal_source: false,
             blame: None,
             file_history: None,
@@ -478,6 +481,7 @@ impl Document {
         let directory_view = crate::directory_view::DirectoryView::load(&path).ok();
         Ok(Self {
             unformatted_input: None,
+            formatted_input: None,
             literal_source: false,
             blame: None,
             file_history: None,
@@ -595,6 +599,7 @@ impl Document {
             source: self.source.clone(),
             input: self.source.clone(),
             unformatted_input: None,
+            formatted_input: None,
             literal_source: false,
             environment: self.environment.clone(),
             language: Some(self.language.clone().unwrap_or_else(|| "md".into())),
@@ -711,6 +716,7 @@ impl Document {
             title: crate::git_links::commit_title(&source),
             input: source.clone(),
             unformatted_input: None,
+            formatted_input: None,
             literal_source: false,
             blame: None,
             file_history: None,
@@ -844,16 +850,36 @@ impl Document {
         self.unformatted_input.is_some()
     }
 
+    pub(crate) fn poll_file_changes(
+        &mut self,
+        worker: &mut crate::file_changes::Worker,
+        track_age: bool,
+    ) {
+        let formatted = if self.is_formatted() {
+            Some(self.input.as_str())
+        } else if track_age {
+            self.formatted_input.as_deref()
+        } else {
+            None
+        };
+        if let Some(changes) = &mut self.file_changes {
+            worker.poll(changes, formatted, track_age);
+        }
+    }
+
     /// Toggle a formatted presentation without changing the source or file.
     pub fn toggle_formatting(&mut self) -> Result<bool> {
         if let Some(input) = self.unformatted_input.take() {
-            self.input = input;
+            self.formatted_input = Some(std::mem::replace(&mut self.input, input));
             return Ok(false);
         }
         if !self.can_format() {
             bail!("Formatting is available for C/C++, GLSL, HLSL, and Metal source files");
         }
-        let formatted = crate::code_format::format(&self.source)?;
+        let formatted = match self.formatted_input.take() {
+            Some(input) => input,
+            None => crate::code_format::format(&self.source)?,
+        };
         self.unformatted_input = Some(std::mem::replace(&mut self.input, formatted));
         Ok(true)
     }
