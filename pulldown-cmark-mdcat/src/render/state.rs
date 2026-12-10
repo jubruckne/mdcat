@@ -240,12 +240,21 @@ pub struct HighlightBlockAttrs {
 pub struct LiteralBlockAttrs {
     /// The indent for this block.
     pub(super) indent: u16,
+    /// How to display this block.
+    pub(super) kind: LiteralBlockKind,
     /// The outer style to include.
     pub(super) style: Style,
     /// The block quote depth this code block sits at.
     pub(super) quote_depth: u16,
     /// The style of the block quote border, if any.
     pub(super) border_style: Option<Style>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiteralBlockKind {
+    Verbatim,
+    Wrapped,
+    Disassembly,
 }
 
 /// Attributes for a Mermaid diagram block, collecting source text until it's fully read and can

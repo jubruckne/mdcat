@@ -14,7 +14,7 @@ use pulldown_cmark::Event::*;
 use pulldown_cmark::Tag;
 use pulldown_cmark::Tag::*;
 use pulldown_cmark::TagEnd;
-use pulldown_cmark::{BlockQuoteKind, Event, HeadingLevel, LinkType};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType};
 use syntect::highlighting::HighlightIterator;
 use syntect::util::LinesWithEndings;
 use textwrap::core::display_width;
@@ -27,6 +27,7 @@ use crate::terminal::capabilities::TerminalCapabilities;
 use crate::theme::CombineStyle;
 use crate::{Environment, Settings, Theme};
 
+mod assembly;
 mod data;
 mod highlighting;
 pub(crate) mod math;
@@ -247,7 +248,9 @@ pub fn write_event<'a, W: Write>(
             TopLevel(TopLevelAttrs::margin_before()).and_data(data).ok()
         }
         (TopLevel(attrs), Start(CodeBlock(kind))) => {
-            if attrs.margin_before != NoMargin {
+            let disassembly = matches!(&kind, CodeBlockKind::Fenced(name)
+                if name.as_ref() == DISASSEMBLY_FENCE);
+            if !disassembly && attrs.margin_before != NoMargin {
                 writeln!(writer)?;
             }
 
@@ -259,7 +262,7 @@ pub fn write_event<'a, W: Write>(
                     Style::new(),
                     0,
                     None,
-                    true,
+                    !disassembly,
                     kind,
                 )?)
                 .and_data(data)
@@ -986,44 +989,57 @@ pub fn write_event<'a, W: Write>(
                 }))
         }
 
-        // Literal blocks without highlighting
+        // Literal blocks, with token highlighting for disassembler output.
         (Stacked(stack, LiteralBlock(attrs)), Text(text)) => {
             let LiteralBlockAttrs {
                 indent,
+                kind,
                 style,
                 quote_depth,
                 border_style,
             } = attrs;
-            let (prefix, _) = quote_line_prefix(
+            let (prefix, prefix_cols) = quote_line_prefix(
                 &settings.terminal_capabilities,
                 &settings.theme,
                 quote_depth,
                 border_style,
             );
-            for line in LinesWithEndings::from(&text) {
-                write_indent(writer, indent)?;
-                write_styled(writer, &settings.terminal_capabilities, &style, line)?;
-                if !line.ends_with('\n') {
-                    writeln!(writer)?;
-                }
-                // The prefix belongs to the line just begun, ahead of the
-                // indent written for it. Empty outside a quote, leaving the
-                // surrounding writes exactly as they were.
-                write!(writer, "{}", prefix)?;
-                write_indent(writer, indent)?;
-            }
-            stack
-                .current(
-                    LiteralBlockAttrs {
-                        indent,
-                        style,
-                        quote_depth,
-                        border_style,
-                    }
-                    .into(),
+            let columns = settings
+                .terminal_size
+                .columns
+                .saturating_sub(prefix_cols)
+                .saturating_sub(indent.saturating_mul(2))
+                .max(1);
+            let options = textwrap::Options::new(usize::from(columns))
+                .word_separator(textwrap::WordSeparator::AsciiSpace)
+                .word_splitter(textwrap::WordSplitter::NoHyphenation);
+            if kind == LiteralBlockKind::Disassembly
+                && matches!(
+                    settings.terminal_capabilities.style,
+                    Some(StyleCapability::Ansi)
                 )
-                .and_data(data)
-                .ok()
+            {
+                assembly::write_wrapped(writer, settings, &text, &options, indent, &prefix, style)?;
+            } else {
+                let wrapped;
+                let text = if kind != LiteralBlockKind::Verbatim {
+                    wrapped = textwrap::fill(&text, options);
+                    wrapped.as_str()
+                } else {
+                    text.as_ref()
+                };
+                for line in LinesWithEndings::from(text) {
+                    write_indent(writer, indent)?;
+                    write_styled(writer, &settings.terminal_capabilities, &style, line)?;
+                    if !line.ends_with('\n') {
+                        writeln!(writer)?;
+                    }
+                    // This prefix belongs to the line just begun.
+                    write!(writer, "{}", prefix)?;
+                    write_indent(writer, indent)?;
+                }
+            }
+            stack.current(attrs.into()).and_data(data).ok()
         }
         (Stacked(stack, LiteralBlock(_)), End(TagEnd::CodeBlock)) => {
             write_code_block_border(

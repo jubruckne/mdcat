@@ -40,7 +40,7 @@ pub fn highlighter() -> &'static Highlighter<'static> {
 ///
 /// Furthermore we completely ignore any background colour settings, to avoid
 /// conflicts with the terminal colour themes.
-fn solarized_to_ansi(style: Style) -> anstyle::Style {
+pub(super) fn solarized_to_ansi(style: Style) -> anstyle::Style {
     let rgb = {
         let fg = style.foreground;
         (fg.r, fg.g, fg.b)
@@ -90,18 +90,22 @@ pub fn write_as_rgb<'a, W: Write, I: Iterator<Item = (Style, &'a str)>>(
     regions: I,
 ) -> Result<()> {
     for (style, text) in regions {
-        let fg = style.foreground;
-        let font = style.font_style;
-        let effects = Effects::new()
-            .set(Effects::BOLD, font.contains(FontStyle::BOLD))
-            .set(Effects::ITALIC, font.contains(FontStyle::ITALIC))
-            .set(Effects::UNDERLINE, font.contains(FontStyle::UNDERLINE));
-        let ansi = anstyle::Style::new()
-            .fg_color(Some(RgbColor(fg.r, fg.g, fg.b).into()))
-            .effects(effects);
+        let ansi = rgb_style(style);
         write!(writer, "{}{}{}", ansi.render(), text, ansi.render_reset())?;
     }
     Ok(())
+}
+
+pub(super) fn rgb_style(style: Style) -> anstyle::Style {
+    let fg = style.foreground;
+    let font = style.font_style;
+    let effects = Effects::new()
+        .set(Effects::BOLD, font.contains(FontStyle::BOLD))
+        .set(Effects::ITALIC, font.contains(FontStyle::ITALIC))
+        .set(Effects::UNDERLINE, font.contains(FontStyle::UNDERLINE));
+    anstyle::Style::new()
+        .fg_color(Some(RgbColor(fg.r, fg.g, fg.b).into()))
+        .effects(effects)
 }
 
 /// Create a highlighter for a given syntect theme.

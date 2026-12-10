@@ -40,6 +40,8 @@ use output::Output;
 /// Argument parsing for mdcat.
 #[allow(missing_docs)]
 pub mod args;
+/// Summaries of local builds and their artifacts.
+pub mod build_view;
 /// User configuration file.
 pub mod config;
 mod frame;
@@ -54,6 +56,18 @@ pub mod toc;
 
 /// Default read size limit for resources.
 pub static DEFAULT_RESOURCE_READ_LIMIT: u64 = 104_857_600;
+
+fn grouped_integer(value: u64) -> String {
+    let digits = value.to_string();
+    let mut result = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    result
+}
 
 /// Whether a path has a supported raster-image filename extension.
 pub fn is_image_path(path: &Path) -> bool {
@@ -149,21 +163,28 @@ pub fn read_input<T: AsRef<str>>(filename: T) -> Result<(PathBuf, String)> {
         stdin().read_to_string(&mut buffer)?;
         Ok((cd, buffer))
     } else {
-        let path = std::path::Path::new(filename.as_ref());
+        let path = cd.join(filename.as_ref());
+        if let Some(overview) = build_view::render_overview(&path, true) {
+            return Ok((path, overview));
+        }
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
         {
-            buffer = gguf_view::render(path)?;
+            buffer = gguf_view::render(&path)?;
         } else {
-            let mut source = File::open(path)?;
-            source.read_to_string(&mut buffer)?;
+            let artifact = if path.is_file() {
+                build_view::render_artifact(&path, None)?
+            } else {
+                None
+            };
+            if let Some(artifact) = artifact {
+                buffer = artifact.into_document();
+            } else {
+                File::open(&path)?.read_to_string(&mut buffer)?;
+            }
         }
-        let base_dir = cd
-            .join(filename.as_ref())
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or(cd);
+        let base_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or(cd);
         Ok((base_dir, buffer))
     }
 }

@@ -79,6 +79,7 @@ pub struct DirectoryView {
     preview_max: Cell<usize>,
     preview_focus: bool,
     dragging_scrollbar: Option<bool>,
+    last_directory_click: Option<(PathBuf, std::time::Instant)>,
     text_selection: crate::text_selection::Selection,
     selection_text: RefCell<Text<'static>>,
     selection_width: usize,
@@ -165,6 +166,7 @@ impl DirectoryView {
             preview_max: Cell::new(0),
             preview_focus: false,
             dragging_scrollbar: None,
+            last_directory_click: None,
             text_selection: Default::default(),
             selection_text: RefCell::new(Text::default()),
             selection_width: 0,
@@ -336,6 +338,7 @@ impl DirectoryView {
                 preview_max: Cell::new(0),
                 preview_focus: false,
                 dragging_scrollbar: None,
+                last_directory_click: None,
                 text_selection: Default::default(),
                 selection_text: RefCell::new(Text::default()),
                 selection_width: 0,
@@ -882,6 +885,7 @@ impl DirectoryView {
             .saturating_add_signed(delta);
     }
     pub fn key(&mut self, code: KeyCode) -> Result<Action> {
+        self.last_directory_click = None;
         if !self.wide.get() {
             self.preview_focus = false;
         }
@@ -1085,7 +1089,11 @@ impl DirectoryView {
         }
     }
 
-    pub fn mouse(&mut self, mouse: MouseEvent, area: Rect) -> Result<()> {
+    pub fn mouse(&mut self, mouse: MouseEvent, area: Rect) -> Result<Action> {
+        let previous_click = match mouse.kind {
+            MouseEventKind::Up(_) | MouseEventKind::Moved => None,
+            _ => self.last_directory_click.take(),
+        };
         let width = usize::from(area.width.saturating_sub(4));
         let left = Self::list_width(width);
         if self.text_selection.dragging {
@@ -1110,13 +1118,13 @@ impl DirectoryView {
                             }
                         }
                     }
-                    return Ok(());
+                    return Ok(Action::None);
                 }
             }
         }
         if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
             self.dragging_scrollbar = None;
-            return Ok(());
+            return Ok(Action::None);
         }
         let list_track = area.x + 2 + left.saturating_sub(1) as u16;
         let preview_track = area.right().saturating_sub(2);
@@ -1144,7 +1152,7 @@ impl DirectoryView {
                 } else if max > 0 {
                     self.list_scroll = position;
                 }
-                return Ok(());
+                return Ok(Action::None);
             }
         }
         if mouse.row <= area.y
@@ -1152,7 +1160,7 @@ impl DirectoryView {
             || mouse.column < area.x + 2
             || mouse.column >= area.right().saturating_sub(2)
         {
-            return Ok(());
+            return Ok(Action::None);
         }
         self.preview_focus = usize::from(mouse.column - area.x - 2) >= Self::list_width(width);
         if self.preview_focus && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -1168,7 +1176,7 @@ impl DirectoryView {
                     if let Some(header) = diff.toggle(row, true) {
                         self.preview_scroll = header.saturating_sub(offset.max(1));
                         self.text_selection = Default::default();
-                        return Ok(());
+                        return Ok(Action::None);
                     }
                 }
             }
@@ -1190,14 +1198,26 @@ impl DirectoryView {
                     );
                     self.text_selection.constrain_diff(diff.selection_bounds());
                     self.selection_width = width;
-                    return Ok(());
+                    return Ok(Action::None);
                 }
             }
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if !self.preview_focus => {
                 let cursor = self.list_start() + usize::from(mouse.row - area.y - 1);
-                if cursor < self.entries.len() {
+                if let Some(entry) = self.entries.get(cursor) {
+                    if entry.directory && mouse.modifiers.is_empty() {
+                        let now = std::time::Instant::now();
+                        if previous_click.is_some_and(|(path, time)| {
+                            path == entry.path
+                                && now.duration_since(time) <= std::time::Duration::from_millis(400)
+                        }) {
+                            self.cursor = cursor;
+                            self.grep_all = false;
+                            return Ok(self.open());
+                        }
+                        self.last_directory_click = Some((entry.path.clone(), now));
+                    }
                     self.grep_all =
                         self.grep_query.is_some() && !self.grep_all && self.cursor == cursor;
                     self.cursor = cursor;
@@ -1210,7 +1230,7 @@ impl DirectoryView {
             MouseEventKind::ScrollUp => self.scroll_preview(-3),
             _ => (),
         }
-        Ok(())
+        Ok(Action::None)
     }
     pub(crate) fn git_scope(&self) -> (&Path, &Path) {
         (&self.root, &self.directory)
@@ -1613,6 +1633,51 @@ mod tests {
             .position(|e| e.path.ends_with(filename))
             .unwrap();
         view.load_preview().unwrap();
+    }
+
+    #[test]
+    fn double_click_enters_only_the_same_directory_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        command(&root, &["init", "-q"]);
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let mut view = DirectoryView::load(&root).unwrap();
+        let area = Rect::new(0, 0, 100, 20);
+        let row = |path| {
+            1 + view
+                .entries
+                .iter()
+                .position(|entry| entry.path == path)
+                .unwrap() as u16
+        };
+        let first_row = row(first);
+        let second_row = row(second.clone());
+        let click = |row, kind| MouseEvent {
+            kind,
+            column: 8,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+
+        assert!(matches!(
+            view.mouse(click(first_row, down), area).unwrap(),
+            Action::None
+        ));
+        view.mouse(click(first_row, up), area).unwrap();
+        assert!(matches!(
+            view.mouse(click(second_row, down), area).unwrap(),
+            Action::None
+        ));
+        view.mouse(click(second_row, up), area).unwrap();
+        assert!(
+            matches!(view.mouse(click(second_row, down), area).unwrap(), Action::Open(path) if path == second)
+        );
+        assert!(matches!(view.key(KeyCode::Enter).unwrap(), Action::Open(path) if path == second));
     }
     fn background_refresh(view: &mut DirectoryView) -> bool {
         view.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(2);

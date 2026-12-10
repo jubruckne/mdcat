@@ -31,6 +31,8 @@ use crate::theme::CombineStyle;
 use crate::Theme;
 use crate::{Environment, Settings};
 
+pub(super) const DISASSEMBLY_FENCE: &str = "mdcat-disassembly";
+
 pub fn write_indent<W: Write>(writer: &mut W, level: u16) -> Result<()> {
     write!(writer, "{}", " ".repeat(level as usize))
 }
@@ -325,6 +327,18 @@ pub fn write_start_code_block<W: Write>(
     // And start the indent for the contents of the block
     write_indent(writer, indent)?;
 
+    let kind = match &block_kind {
+        CodeBlockKind::Fenced(name) if name.as_ref() == "mdcat-wrap" => LiteralBlockKind::Wrapped,
+        CodeBlockKind::Fenced(name) if name.as_ref() == DISASSEMBLY_FENCE => {
+            LiteralBlockKind::Disassembly
+        }
+        _ => LiteralBlockKind::Verbatim,
+    };
+    let literal_style = if kind == LiteralBlockKind::Disassembly {
+        style
+    } else {
+        settings.theme.code_style.on_top_of(&style)
+    };
     match (&settings.terminal_capabilities.style, block_kind) {
         (_, CodeBlockKind::Fenced(name)) if name.eq_ignore_ascii_case("mermaid") => {
             Ok(MermaidBlockAttrs {
@@ -335,11 +349,14 @@ pub fn write_start_code_block<W: Write>(
             }
             .into())
         }
-        (Some(StyleCapability::Ansi), CodeBlockKind::Fenced(name)) if !name.is_empty() => {
+        (Some(StyleCapability::Ansi), CodeBlockKind::Fenced(name))
+            if !name.is_empty() && kind == LiteralBlockKind::Verbatim =>
+        {
             match settings.syntax_set.find_syntax_by_token(&name) {
                 None => Ok(LiteralBlockAttrs {
                     indent,
-                    style: settings.theme.code_style.on_top_of(&style),
+                    kind,
+                    style: literal_style,
                     quote_depth,
                     border_style,
                 }
@@ -360,7 +377,8 @@ pub fn write_start_code_block<W: Write>(
         }
         (_, _) => Ok(LiteralBlockAttrs {
             indent,
-            style: settings.theme.code_style.on_top_of(&style),
+            kind,
+            style: literal_style,
             quote_depth,
             border_style,
         }

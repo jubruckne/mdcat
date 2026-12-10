@@ -476,24 +476,28 @@ pub fn run(
             let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let tick = (animation_started.elapsed().as_millis() / 100) % spinner.len() as u128;
             if rendered_width.is_none() {
-                let paths = history
+                let documents = history
                     .iter()
-                    .map(|(parent, _, _)| parent.path.as_path())
-                    .chain(std::iter::once(document.path.as_path()))
+                    .map(|(parent, _, _)| parent)
+                    .chain(std::iter::once(&document));
+                let paths = documents
+                    .clone()
+                    .filter(|doc| doc.title.is_none())
+                    .map(|doc| doc.path.as_path())
                     .collect::<Vec<_>>();
-                titles = document_titles(&paths);
-                for (index, doc) in history
-                    .iter()
-                    .map(|(doc, _, _)| doc)
-                    .chain(std::iter::once(&document))
-                    .enumerate()
-                {
-                    if let Some(title) = &doc.title {
-                        titles[index].clone_from(title);
-                    } else if doc.is_directory {
-                        titles[index] = directory_title(&doc.path, &working_directory);
-                    }
-                }
+                let mut path_titles = document_titles(&paths).into_iter();
+                titles = documents
+                    .map(|doc| {
+                        doc.title.clone().unwrap_or_else(|| {
+                            let title = path_titles.next().expect("title for unnamed document");
+                            if doc.is_directory {
+                                directory_title(&doc.path, &working_directory)
+                            } else {
+                                title
+                            }
+                        })
+                    })
+                    .collect();
                 response_renderer = Renderer::new(
                     response_renderer
                         .options()
@@ -514,10 +518,12 @@ pub fn run(
                 match columns {
                     Some(0) => u16::MAX,
                     Some(limit) => width.min(limit),
+                    None if document.has_disassembly() => width,
                     None => width.min(80),
                 }
             };
             if rendered_width != Some((width, table_width)) {
+                document.fit_disassembly(size.width, width.min(table_width));
                 highlighted_changes = None;
                 let identity = (&document.path, &document.input);
                 if table_sort_document
@@ -563,9 +569,9 @@ pub fn run(
                 text_table_bounds = table_bounds
                     .iter()
                     .filter(|(row, _)| {
-                        !markdown_table_bounds
-                            .iter()
-                            .any(|(markdown_row, _)| markdown_row == row)
+                        markdown_table_bounds
+                            .binary_search_by_key(row, |(markdown_row, _)| *markdown_row)
+                            .is_err()
                     })
                     .cloned()
                     .collect();
@@ -580,7 +586,7 @@ pub fn run(
                     &text_table_sorts,
                     (!displayed_row_order.is_empty()).then_some(displayed_row_order.as_mut_slice()),
                 );
-                if document.is_directory
+                if (document.is_directory || document.is_build_view)
                     && selected
                         .as_ref()
                         .is_none_or(|target| !links.iter().any(|link| &link.target == target))
@@ -1041,7 +1047,7 @@ pub fn run(
                     &links,
                     table_body_area,
                     table_body_scroll,
-                    if document.is_directory {
+                    if document.is_directory || document.is_build_view {
                         selected.as_deref()
                     } else {
                         None
@@ -2057,7 +2063,10 @@ pub fn run(
                         && key.code == KeyCode::Char('n')
                         && key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
-                    if document.is_directory || document.image.is_some() || !document.path.is_file()
+                    if document.is_directory
+                        || document.is_build_view
+                        || document.image.is_some()
+                        || !document.path.is_file()
                     {
                         status = " No editable file in this window ".into();
                     } else {
@@ -2123,7 +2132,7 @@ pub fn run(
                         && !key
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && document.is_directory
+                        && (document.is_directory || document.is_build_view)
                         && matches!(
                             key.code,
                             KeyCode::Up
@@ -2383,10 +2392,19 @@ pub fn run(
                             }
                         }
                     } else if !matches!(mouse.kind, MouseEventKind::Moved) {
-                        if let Err(error) =
-                            document.directory_view.as_mut().unwrap().mouse(mouse, area)
-                        {
-                            status = format!(" {error:#} ");
+                        match document.directory_view.as_mut().unwrap().mouse(mouse, area) {
+                            Ok(crate::directory_view::Action::Open(path)) => {
+                                open_target = Some(
+                                    url::Url::from_file_path(path)
+                                        .map_err(|_| anyhow::anyhow!("Invalid file path"))?
+                                        .to_string(),
+                                );
+                            }
+                            Ok(crate::directory_view::Action::Preview) => {
+                                open_target = Some("mdcat-directory-diff:".into());
+                            }
+                            Ok(_) => (),
+                            Err(error) => status = format!(" {error:#} "),
                         }
                         rendered_width = None;
                     }
@@ -2759,7 +2777,22 @@ pub fn run(
                     }
                     continue;
                 }
-                if !pasted_path && is_current_document_link(&document, &target) {
+                if !pasted_path && document.toggle_disassembly(&target) {
+                    if let Some(link) = links.iter().find(|link| link.target == target) {
+                        scroll = cursor_scroll(link.line, scroll, height);
+                    }
+                    rendered_width = None;
+                    selected = Some(target);
+                    status.clear();
+                    continue;
+                }
+                let build_page = (!pasted_path)
+                    .then(|| document.build_page(&target))
+                    .flatten();
+                if !pasted_path
+                    && build_page.is_none()
+                    && is_current_document_link(&document, &target)
+                {
                     if open_directory_all {
                         if let Some(view) = document.directory_view.as_mut() {
                             match view.show_all() {
@@ -2799,6 +2832,9 @@ pub fn run(
                         let (next, line) =
                             crate::navigation::Document::load_pasted_argument(&target, options)?;
                         return Ok((next, line.map(|line| format!("L{line}"))));
+                    }
+                    if let Some(page) = build_page {
+                        return Ok((document.open_build_page(&target, page)?, None));
                     }
                     let anchor = url::Url::parse(&target)?
                         .fragment()
@@ -2846,11 +2882,9 @@ pub fn run(
                         if let Some(view) = document.directory_view.as_mut() {
                             view.set_marker_focus(false);
                         }
-                        history.push((
-                            std::mem::replace(&mut document, next),
-                            scroll,
-                            selected.take(),
-                        ));
+                        let previous = std::mem::replace(&mut document, next);
+                        let previous_selection = selected.take();
+                        history.push((previous, scroll, previous_selection));
                         scroll = 0;
                         pending_anchor = anchor.map(|anchor| (anchor, find_query.is_none()));
                         highlighted_source_line = None;
@@ -3092,6 +3126,7 @@ impl FindPopup {
         let width = (bounds.width / 3)
             .saturating_sub(4)
             .clamp(20, 80)
+            .saturating_add(2)
             .min(bounds.width);
         let max_height = (bounds.height / 2).clamp(3, 14).min(bounds.height);
         let height = (count.max(1) + 2).min(usize::from(max_height)) as u16;
@@ -5549,7 +5584,14 @@ fn discover_file_links(
     Text<'static>,
     Vec<pulldown_cmark_mdcat::ratatui::LinkRegion>,
 ) {
+    links.sort_by_key(|link| link.line);
+    let mut remaining = links.as_slice();
+    let mut discovered = Vec::new();
     for (line_number, line) in text.lines.iter().enumerate() {
+        let line_end = remaining.partition_point(|link| link.line == line_number);
+        let (explicit, rest) = remaining.split_at(line_end);
+        remaining = rest;
+        let discovered_start = discovered.len();
         let content = line
             .spans
             .iter()
@@ -5560,6 +5602,14 @@ fn discover_file_links(
             .into_iter()
             .chain(document.commits.references(&content))
         {
+            // A generated artifact heading can spell the file's own name.
+            // Keep the first explicit action reachable with Enter.
+            if document.is_build_view
+                && url.fragment().is_none()
+                && url.to_file_path().is_ok_and(|path| path == document.path)
+            {
+                continue;
+            }
             // Match the terminal renderer's local file URL form.
             if url.scheme() == "file" {
                 url.set_host(Some(&document.environment.hostname))
@@ -5568,11 +5618,12 @@ fn discover_file_links(
             let start = Line::raw(&content[..range.start]).width();
             let end = Line::raw(&content[..range.end]).width();
             // Explicit Markdown links retain their destination, even when their label is a path.
-            if !links
+            if !explicit
                 .iter()
-                .any(|link| link.line == line_number && link.start < end && link.end > start)
+                .chain(&discovered[discovered_start..])
+                .any(|link| link.start < end && link.end > start)
             {
-                links.push(pulldown_cmark_mdcat::ratatui::LinkRegion {
+                discovered.push(pulldown_cmark_mdcat::ratatui::LinkRegion {
                     line: line_number,
                     start,
                     end,
@@ -5581,6 +5632,7 @@ fn discover_file_links(
             }
         }
     }
+    links.extend(discovered);
     links.sort_by_key(|link| (link.line, link.start));
     (text, links)
 }
@@ -6777,6 +6829,7 @@ mod tests {
             assert_eq!(search.popup.pinned_file, Some(header));
             assert_eq!(search.popup.offset, index - 2);
             let area = search.popup.area;
+            assert_eq!(area.width, 31);
             let buffer = terminal.backend().buffer();
             let heading: String = (area.x + 1..area.right() - 1)
                 .map(|column| buffer[(column, area.y + 1)].symbol())

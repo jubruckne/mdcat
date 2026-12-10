@@ -1741,6 +1741,64 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_command_block_fits_the_viewport_and_keeps_all_flags() {
+        let command = "clang -Wl,-headerpad_max_install_names -o runner -licucore";
+        let wrapped = text_from_str(&format!("```mdcat-wrap\n{command}\n```"), 24).unwrap();
+        assert!(wrapped.lines.iter().all(|line| line.width() <= 24));
+        let content: String = text_content(&wrapped).split_whitespace().collect();
+        assert_eq!(content, command.split_whitespace().collect::<String>());
+
+        let literal = text_from_str(&format!("```\n{command}\n```"), 24).unwrap();
+        assert!(text_content(&literal).contains(command));
+    }
+
+    #[test]
+    fn disassembly_highlights_tokens_and_starts_directly_below_the_label() {
+        let markdown = concat!(
+            "[- f()](<mdcat-disassembly:function-0>)  \n\n",
+            "```mdcat-disassembly\n",
+            "    259c0: sub sp, sp, #0xa20 ## datatype.cpp:3905:6\n",
+            "    259c4: movq $0x20, %rax # an annotated call\n```\n\n",
+            "[+ g()](<mdcat-disassembly:function-1>)\n",
+        );
+        let renderer = Renderer::default();
+        let settings = renderer.settings(40);
+        let environment =
+            Environment::for_local_directory(&std::env::current_dir().unwrap()).unwrap();
+        let (text, _) = push_linked_text(
+            &settings,
+            &environment,
+            &NOOP_RESOURCE_HANDLER,
+            Parser::new(markdown),
+        )
+        .unwrap();
+        let rows: Vec<_> = text.lines.iter().map(ToString::to_string).collect();
+        let label = rows.iter().position(|row| row.trim() == "- f()").unwrap();
+        assert!(rows[label + 1].trim_start().starts_with("259c0:"));
+        assert!(rows.iter().any(|row| row.contains("datatype.cpp:3905:6")));
+        assert!(rows.iter().any(|row| row.contains("259c4: movq")));
+        assert!(rows.iter().any(|row| row.trim() == "+ g()"));
+        assert!(text.lines.iter().all(|line| line.width() <= 40));
+
+        let style_of = |token: &str| {
+            text.lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains(token))
+                .unwrap_or_else(|| panic!("missing styled span for {token}"))
+                .style
+        };
+        assert!(style_of("259c0:").add_modifier.contains(Modifier::DIM));
+        assert!(style_of("sub").add_modifier.contains(Modifier::BOLD));
+        assert_ne!(style_of("sub").fg, style_of("sp").fg);
+        assert_ne!(style_of("sp").fg, style_of("#0xa20").fg);
+        assert_eq!(style_of("sp"), style_of("%rax"));
+        assert_eq!(style_of("#0xa20"), style_of("$0x20"));
+        assert!(style_of("##").add_modifier.contains(Modifier::DIM));
+        assert_eq!(style_of("##"), style_of("datatype.cpp:3905:6"));
+    }
+
+    #[test]
     fn renders_markdown_from_reader_to_ratatui_text() {
         let text = text_from_read(Cursor::new("Hello **world**"), 80).unwrap();
 

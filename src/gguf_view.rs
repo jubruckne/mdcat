@@ -2,6 +2,8 @@
 use anyhow::{Context, Result};
 use std::{fs::File, path::Path, sync::Arc};
 
+use crate::grouped_integer;
+
 mod header;
 mod iq3_s;
 
@@ -38,7 +40,7 @@ pub fn render(path: &Path) -> Result<String> {
         let (kind, size) = match tensor_format(tensor.kind) {
             Some((name, block, bytes)) => (
                 name.to_owned(),
-                grouped_size(tensor_size(block, bytes, &tensor.shape)?),
+                grouped_integer(tensor_size(block, bytes, &tensor.shape)?),
             ),
             None => (format!("Unknown ({})", tensor.kind), "—".to_owned()),
         };
@@ -50,18 +52,6 @@ pub fn render(path: &Path) -> Result<String> {
     out.push_str(&serde_json::to_string_pretty(&model.metadata)?);
     out.push_str("\n```\n");
     Ok(out)
-}
-
-fn grouped_size(size: u64) -> String {
-    let digits = size.to_string();
-    let mut result = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    result
 }
 
 // GGML storage layout, in elements and bytes per block.
@@ -154,7 +144,7 @@ mod tests {
         );
         assert!(output
             .contains("| Tensor | Shape | Type | Size (bytes) |\n| --- | ---: | --- | ---: |"));
-        assert_eq!(grouped_size(1_232_128), "1,232,128");
+        assert_eq!(grouped_integer(1_232_128), "1,232,128");
         assert!(output.contains("\"general.name\": \"Example\""));
         let data = TensorData::open(&path, 0).unwrap();
         assert_eq!(data.shape, vec![4, 32]);

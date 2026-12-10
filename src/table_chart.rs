@@ -207,19 +207,33 @@ pub(crate) fn sort_markdown_with_sources<'a>(
         while let Some(event) = events.next() {
             if matches!(event, Event::End(TagEnd::Table)) {
                 if let Some(sort) = sort {
-                    let numeric = rows.iter().all(|(key, _, _)| number(key).is_some());
-                    rows.sort_by(|a, b| {
-                        let ordering = if numeric {
-                            number(&a.0).unwrap().total_cmp(&number(&b.0).unwrap())
-                        } else {
-                            a.0.to_lowercase().cmp(&b.0.to_lowercase())
-                        };
-                        if sort.descending {
-                            ordering.reverse()
-                        } else {
-                            ordering
-                        }
-                    });
+                    if rows
+                        .iter()
+                        .all(|(key, _, _)| key == "undefined" || hex_address(key).is_some())
+                    {
+                        rows.sort_by_cached_key(|(key, _, _)| {
+                            let address = hex_address(key);
+                            let value = address.unwrap_or_default();
+                            (
+                                address.is_none(),
+                                if sort.descending { !value } else { value },
+                            )
+                        });
+                    } else {
+                        let numeric = rows.iter().all(|(key, _, _)| number(key).is_some());
+                        rows.sort_by(|a, b| {
+                            let ordering = if numeric {
+                                number(&a.0).unwrap().total_cmp(&number(&b.0).unwrap())
+                            } else {
+                                a.0.to_lowercase().cmp(&b.0.to_lowercase())
+                            };
+                            if sort.descending {
+                                ordering.reverse()
+                            } else {
+                                ordering
+                            }
+                        });
+                    }
                     let first = source_row - rows.len();
                     if let Some(sources) = source_rows
                         .as_deref_mut()
@@ -937,6 +951,10 @@ fn number(value: &str) -> Option<f64> {
     let token = token.trim_end_matches('%').replace(',', "");
     let value = token.parse::<f64>().ok()?;
     value.is_finite().then_some(value)
+}
+
+fn hex_address(value: &str) -> Option<u64> {
+    u64::from_str_radix(value.strip_prefix("0x")?, 16).ok()
 }
 
 fn display_value(raw: &str, value: Option<f64>) -> String {
@@ -2214,6 +2232,57 @@ mod tests {
             })
             .collect();
         assert_eq!(destinations, ["b.md", "c.md", "a.md"]);
+    }
+
+    #[test]
+    fn sorts_hex_addresses_exactly_and_keeps_undefined_symbols_last() {
+        let input = "| Address | Symbol |\n|---:|---|\n| undefined | missing |\n| 0x10 | sixteen |\n| 0x1000000000000001 | high |\n| 0x2 | two |\n| 0x1000000000000000 | lower |\n";
+        let mut order = Vec::new();
+        for descending in [false, true] {
+            let events =
+                pulldown_cmark::Parser::new_ext(input, pulldown_cmark::Options::ENABLE_TABLES)
+                    .collect();
+            let sorts = HashMap::from([(
+                0,
+                Sort {
+                    column: 0,
+                    descending,
+                },
+            )]);
+            order.push(
+                sort_markdown(events, &sorts)
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        Event::Text(text)
+                            if text.as_ref() == "undefined" || hex_address(&text).is_some() =>
+                        {
+                            Some(text.into_string())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            order[0],
+            [
+                "0x2",
+                "0x10",
+                "0x1000000000000000",
+                "0x1000000000000001",
+                "undefined"
+            ]
+        );
+        assert_eq!(
+            order[1],
+            [
+                "0x1000000000000001",
+                "0x1000000000000000",
+                "0x10",
+                "0x2",
+                "undefined"
+            ]
+        );
     }
 
     #[test]
