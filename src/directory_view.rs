@@ -10,12 +10,16 @@ use ratatui::{
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashSet},
+    ffi::OsString,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::Arc,
 };
 
-use crate::git_directory::git;
+use crate::git_directory::{self, git};
+
+const DIFF_PREVIEW_FILE_LIMIT: u64 = 512 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Change {
@@ -64,6 +68,7 @@ pub struct DirectoryView {
     head: Option<Vec<u8>>,
     preview_stamp: Option<(u64, Option<std::time::SystemTime>)>,
     changes: BTreeMap<PathBuf, Change>,
+    head_blobs: BTreeMap<PathBuf, String>,
     entries: Vec<Entry>,
     cursor: usize,
     list_scroll: usize,
@@ -75,6 +80,7 @@ pub struct DirectoryView {
     grep_links: Vec<Option<GrepLink>>,
     preview: Preview,
     patch: Arc<str>,
+    omitted_files: usize,
     preview_scroll: usize,
     preview_max: Cell<usize>,
     preview_focus: bool,
@@ -151,6 +157,7 @@ impl DirectoryView {
             head: None,
             preview_stamp: None,
             changes: BTreeMap::new(),
+            head_blobs: BTreeMap::new(),
             entries: Vec::new(),
             cursor: 0,
             list_scroll: 0,
@@ -162,6 +169,7 @@ impl DirectoryView {
             grep_links: Vec::new(),
             preview: Preview::Text(Text::default()),
             patch: "".into(),
+            omitted_files: 0,
             preview_scroll: 0,
             preview_max: Cell::new(0),
             preview_focus: false,
@@ -289,6 +297,7 @@ impl DirectoryView {
                     let changed = self.entries != next.entries
                         || self.changes != next.changes
                         || self.patch != next.patch
+                        || self.omitted_files != next.omitted_files
                         || text_changed;
                     if changed {
                         if self.selected_path() != next.selected_path() {
@@ -303,9 +312,11 @@ impl DirectoryView {
                             self.preview = next.preview;
                         }
                         self.patch = next.patch;
+                        self.omitted_files = next.omitted_files;
                     }
                     self.preview_stamp = next.preview_stamp;
                     self.head = next.head;
+                    self.head_blobs = next.head_blobs;
                     return Ok(changed || expired);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(expired),
@@ -323,6 +334,7 @@ impl DirectoryView {
                 head: self.head.clone(),
                 preview_stamp: self.preview_stamp,
                 changes: self.changes.clone(),
+                head_blobs: self.head_blobs.clone(),
                 entries: self.entries.clone(),
                 cursor: self.cursor,
                 list_scroll: self.list_start(),
@@ -334,6 +346,7 @@ impl DirectoryView {
                 grep_links: Vec::new(),
                 preview: Preview::Text(Text::default()),
                 patch: self.patch.clone(),
+                omitted_files: self.omitted_files,
                 preview_scroll: 0,
                 preview_max: Cell::new(0),
                 preview_focus: false,
@@ -356,6 +369,7 @@ impl DirectoryView {
                 let changed_only = snapshot.changed_only;
                 let result = (|| -> Result<()> {
                     let old_changes = snapshot.changes.clone();
+                    let old_head_blobs = std::mem::take(&mut snapshot.head_blobs);
                     let old_head = snapshot.head.clone();
                     let old_entries = snapshot.entries.clone();
                     snapshot.read_changes()?;
@@ -365,6 +379,7 @@ impl DirectoryView {
                     // A covered view reloads its preview when it returns to the foreground.
                     if !snapshot.marker_focused
                         || old_changes == snapshot.changes
+                            && old_head_blobs == snapshot.head_blobs
                             && old_head == snapshot.head
                             && old_entries == snapshot.entries
                             && snapshot.preview_stamp == snapshot.selected_stamp()
@@ -440,13 +455,14 @@ impl DirectoryView {
             &[path],
         )?;
         self.changes.clear();
+        self.head_blobs.clear();
         let mut records = bytes.split(|b| *b == 0);
         while let Some(record) = records.next() {
             if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
                 self.head = (oid != b"(initial)").then(|| oid.to_vec());
                 continue;
             }
-            let (index, path, old) = match record.first() {
+            let (index, path, old, head_blob) = match record.first() {
                 Some(b'1' | b'2' | b'u') => {
                     let fields = if record[0] == b'1' {
                         9
@@ -467,19 +483,30 @@ impl DirectoryView {
                     } else {
                         None
                     };
+                    let (head_mode, head_oid) = if record[0] == b'u' {
+                        (parts[4], parts[8]) // Stage 2 is the HEAD side of the conflict.
+                    } else {
+                        (parts[3], parts[6])
+                    };
+                    let head_blob = matches!(head_mode, b"100644" | b"100755" | b"120000")
+                        .then(|| String::from_utf8_lossy(head_oid).into_owned());
                     (
                         parts[1][0],
                         self.root.join(path_bytes(parts[fields - 1])),
                         old,
+                        head_blob,
                     )
                 }
-                Some(b'?') => (b'?', self.root.join(path_bytes(&record[2..])), None),
+                Some(b'?') => (b'?', self.root.join(path_bytes(&record[2..])), None, None),
                 _ => continue,
             };
             if path.starts_with(&self.directory) {
-                let stamp = std::fs::metadata(&path)
+                let stamp = std::fs::symlink_metadata(&path)
                     .ok()
                     .map(|m| (m.len(), m.modified().ok()));
+                if let Some(head_blob) = head_blob {
+                    self.head_blobs.insert(path.clone(), head_blob);
+                }
                 self.changes.insert(path, Change { index, old, stamp });
             }
         }
@@ -663,7 +690,70 @@ impl DirectoryView {
         Some((metadata.len(), metadata.modified().ok()))
     }
 
-    fn tracked_patch(&self, paths: &[PathBuf]) -> Result<String> {
+    fn oversized_files(&self, scope: &Path) -> Result<BTreeSet<&Path>> {
+        let mut oversized = BTreeSet::new();
+        let mut head_blobs = Vec::new();
+        for (path, change) in &self.changes {
+            if !path.starts_with(scope) {
+                continue;
+            }
+            if change
+                .stamp
+                .is_some_and(|(len, _)| len >= DIFF_PREVIEW_FILE_LIMIT)
+            {
+                oversized.insert(path.as_path());
+            } else if let Some(oid) = self.head_blobs.get(path) {
+                head_blobs.push((path.as_path(), oid));
+            }
+        }
+        if head_blobs.is_empty() {
+            return Ok(oversized);
+        }
+        // Check before-images as well, including deletions and files that shrank.
+        let mut child = git_directory::command(&self.root)
+            .arg("cat-file")
+            .arg("--batch-check=%(objectsize)")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .spawn()?;
+        let mut input = child.stdin.take().context("Missing cat-file input pipe")?;
+        let output = std::thread::scope(|scope| -> Result<_> {
+            let blobs = &head_blobs;
+            let writer = scope.spawn(move || -> std::io::Result<()> {
+                for (_, oid) in blobs {
+                    writeln!(input, "{oid}")?;
+                }
+                Ok(())
+            });
+            let output = child.wait_with_output()?;
+            writer
+                .join()
+                .ok()
+                .context("Git object size writer stopped")??;
+            Ok(output)
+        })?;
+        anyhow::ensure!(
+            output.status.success(),
+            "Git object sizes: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        for ((path, _), size) in head_blobs
+            .into_iter()
+            .zip(String::from_utf8_lossy(&output.stdout).lines())
+        {
+            if size
+                .parse::<u64>()
+                .is_ok_and(|len| len >= DIFF_PREVIEW_FILE_LIMIT)
+            {
+                oversized.insert(path);
+            }
+        }
+        Ok(oversized)
+    }
+
+    fn tracked_patch(&self, paths: &[PathBuf], excluded: &[PathBuf]) -> Result<String> {
         let args = [
             "diff",
             "--no-ext-diff",
@@ -672,12 +762,28 @@ impl DirectoryView {
             "--find-renames",
             "HEAD",
         ];
-        Ok(String::from_utf8_lossy(&git(&self.root, &args, paths)?).into_owned())
+        let patch = if excluded.is_empty() {
+            git(&self.root, &args, paths)?
+        } else {
+            let pathspecs = paths
+                .iter()
+                .map(|path| (":(literal)", path))
+                .chain(excluded.iter().map(|path| (":(exclude,literal)", path)))
+                .map(|(prefix, path)| {
+                    let mut pathspec = OsString::from(prefix);
+                    pathspec.push(path);
+                    PathBuf::from(pathspec)
+                })
+                .collect::<Vec<_>>();
+            git_directory::git_with_pathspecs(&self.root, &args, &pathspecs, false)?
+        };
+        Ok(String::from_utf8_lossy(&patch).into_owned())
     }
 
-    fn directory_patch(&self, directory: &Path) -> Result<String> {
+    fn directory_patch(&self, directory: &Path, omitted: &BTreeSet<&Path>) -> Result<String> {
         let mut paths = vec![directory.strip_prefix(&self.root)?.to_owned()];
         let mut additions = Vec::new();
+        let mut excluded = Vec::new();
         let mut tracked = false;
         for (path, change) in self
             .changes
@@ -685,7 +791,14 @@ impl DirectoryView {
             .filter(|(path, _)| path.starts_with(directory))
         {
             if self.head.is_none() || change.index == b'?' {
-                additions.push(path);
+                if !omitted.contains(path.as_path()) {
+                    additions.push(path);
+                }
+            } else if omitted.contains(path.as_path()) {
+                excluded.push(path.strip_prefix(&self.root)?.to_owned());
+                if let Some(old) = &change.old {
+                    excluded.push(old.strip_prefix(&self.root)?.to_owned());
+                }
             } else {
                 tracked = true;
                 if let Some(old) = &change.old {
@@ -696,7 +809,7 @@ impl DirectoryView {
             }
         }
         let mut patch = if tracked {
-            self.tracked_patch(&paths)?
+            self.tracked_patch(&paths, &excluded)?
         } else {
             String::new()
         };
@@ -706,11 +819,25 @@ impl DirectoryView {
         Ok(patch)
     }
 
+    fn file_patch(&self, path: &Path) -> Result<String> {
+        let relative = path.strip_prefix(&self.root)?;
+        let change = self.changes.get(path);
+        if self.head.is_none() || change.is_some_and(|change| change.index == b'?') {
+            return addition(path, relative);
+        }
+        let mut paths = vec![relative.to_owned()];
+        if let Some(old) = change.and_then(|change| change.old.as_ref()) {
+            paths.push(old.strip_prefix(&self.root)?.to_owned());
+        }
+        self.tracked_patch(&paths, &[])
+    }
+
     fn load_preview(&mut self) -> Result<()> {
         self.text_selection = Default::default();
         self.preview_stamp = self.selected_stamp();
         self.preview_scroll = 0;
         self.patch = "".into();
+        self.omitted_files = 0;
         self.grep_links.clear();
         if let Some(query) = &self.grep_query {
             let relative = if self.grep_all {
@@ -742,39 +869,54 @@ impl DirectoryView {
             return Ok(());
         };
         let path = &entry.path;
-        if entry.directory {
+        let omitted = self.oversized_files(path)?;
+        let omitted_files = omitted.len();
+        let patch = if entry.directory {
+            self.directory_patch(path, &omitted)?
+        } else if omitted_files == 0 {
+            self.file_patch(path)?
+        } else {
+            String::new()
+        };
+        self.omitted_files = omitted_files;
+        let notice = (omitted_files > 0).then(|| {
+            let noun = if omitted_files == 1 { "file" } else { "files" };
+            format!("Omitted {omitted_files} {noun} ≥512 KiB. Press d for full diff.")
+        });
+        if !patch.is_empty() {
+            self.patch = patch.into();
+            let mut diff = crate::diff_view::DiffView::parse(&self.patch);
+            if entry.directory {
+                diff.set_heading(format!(
+                    "{}/",
+                    clean(&path.strip_prefix(&self.directory)?.to_string_lossy())
+                ));
+            } else {
+                diff.set_fold_markers_visible(false);
+                diff.fold_all(false);
+            }
+            if let Some(notice) = notice {
+                diff.prepend_note(notice);
+            }
+            diff.set_comparison_label("HEAD → working tree");
+            self.preview = Preview::Diff(diff);
+        } else if entry.directory {
             let heading = format!(
                 "{}/",
                 clean(&path.strip_prefix(&self.directory)?.to_string_lossy())
             );
-            self.patch = self.directory_patch(path)?.into();
-            self.preview = if self.patch.is_empty() {
-                Preview::Text(Text::from(format!("{heading}\n\nNo file changes in HEAD → working tree.\nEnter to browse this directory.")))
-            } else {
-                let mut diff = crate::diff_view::DiffView::parse(&self.patch);
-                diff.set_heading(heading);
-                diff.set_comparison_label("HEAD → working tree");
-                Preview::Diff(diff)
-            };
-            return Ok(());
-        }
-        let relative = path.strip_prefix(&self.root)?.to_owned();
-        let change = self.changes.get(path);
-        let mut paths = vec![relative.clone()];
-        if let Some(old) = change.and_then(|c| c.old.as_ref()) {
-            paths.push(old.strip_prefix(&self.root)?.to_owned());
-        }
-        let untracked = change.is_some_and(|c| c.index == b'?');
-        let patch = if untracked || self.head.is_none() {
-            if path.exists() {
-                addition(path, &relative)?
-            } else {
-                String::new()
-            }
+            let detail = notice
+                .as_deref()
+                .unwrap_or("No file changes in HEAD → working tree.");
+            self.preview = Preview::Text(Text::from(format!(
+                "{heading}\n\n{detail}\nEnter to browse this directory."
+            )));
+        } else if let Some(notice) = notice {
+            let relative = path.strip_prefix(&self.root)?;
+            let heading = clean(&relative.to_string_lossy());
+            self.preview = Preview::Text(Text::from(format!("{heading}\n\n{notice}")));
         } else {
-            self.tracked_patch(&paths)?
-        };
-        if patch.is_empty() {
+            let relative = path.strip_prefix(&self.root)?;
             let contents = if path.is_file() {
                 match String::from_utf8(std::fs::read(path)?) {
                     Ok(text) if !text.contains('\0') => text
@@ -799,18 +941,23 @@ impl DirectoryView {
                 clean(&relative.to_string_lossy()),
                 "HEAD → working tree"
             )));
-        } else {
-            self.patch = patch.into();
-            let mut diff = crate::diff_view::DiffView::parse(&self.patch);
-            diff.set_comparison_label("HEAD → working tree");
-            diff.set_fold_markers_visible(false);
-            diff.fold_all(false);
-            self.preview = Preview::Diff(diff);
         }
         Ok(())
     }
-    pub fn patch(&self) -> &str {
-        &self.patch
+
+    pub fn comparison_patch(&self) -> Result<String> {
+        if self.omitted_files == 0 {
+            return Ok(self.patch.to_string());
+        }
+        let entry = self
+            .entries
+            .get(self.cursor)
+            .context("No selected file or directory")?;
+        if entry.directory {
+            self.directory_patch(&entry.path, &BTreeSet::new())
+        } else {
+            self.file_patch(&entry.path)
+        }
     }
 
     pub(crate) fn selected_directory_label(&self) -> Option<String> {
@@ -910,7 +1057,7 @@ impl DirectoryView {
         match code {
             KeyCode::Enter => return Ok(self.open()),
             KeyCode::Char('d') => {
-                return Ok(if self.patch.is_empty() {
+                return Ok(if self.patch.is_empty() && self.omitted_files == 0 {
                     self.open()
                 } else {
                     Action::Preview
@@ -1269,6 +1416,8 @@ impl DirectoryView {
             Span::raw(
                 if self.selected_directory().is_some() && !self.patch.is_empty() {
                     " · Tab: focus diff · e/c: expand/collapse all · d: open diff "
+                } else if self.omitted_files > 0 {
+                    " · d: open diff "
                 } else {
                     " · Ctrl+G: grep · a: all results · r: refresh "
                 },
@@ -2203,13 +2352,13 @@ mod tests {
         let view = document.directory_view.as_mut().unwrap();
         view.height = 24;
         select(view, "src");
-        assert!(view.patch().contains("+updated value"));
-        assert!(view.patch().contains("-deleted value"));
-        assert!(view.patch().contains("+untracked value"));
+        assert!(view.patch.contains("+updated value"));
+        assert!(view.patch.contains("-deleted value"));
+        assert!(view.patch.contains("+untracked value"));
         assert!(view
-            .patch()
+            .patch
             .contains("rename from move.txt\nrename to src/moved.txt"));
-        assert!(!view.patch().contains("outside value"));
+        assert!(!view.patch.contains("outside value"));
         if let Preview::Diff(diff) = &view.preview {
             let folded = diff.render(110, true);
             assert_eq!(folded.lines[0].to_string().trim_end(), "src/");
@@ -2236,6 +2385,57 @@ mod tests {
         let comparison = document.open_directory_diff().unwrap();
         assert!(comparison.title.unwrap().ends_with("src/"));
         assert!(comparison.diff.is_some());
+    }
+
+    #[test]
+    fn diff_preview_omits_large_files_and_keeps_smaller_changes() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let root = dir.path();
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        let large = vec![b'x'; DIFF_PREVIEW_FILE_LIMIT as usize];
+        std::fs::write(src.join("deleted [large].txt"), &large).unwrap();
+        std::fs::write(src.join("small.txt"), "before\n").unwrap();
+        command(root, &["add", "src"]);
+        command(root, &["commit", "-qm", "Add files"]);
+        std::fs::remove_file(src.join("deleted [large].txt")).unwrap();
+        std::fs::write(src.join("small.txt"), "after\n").unwrap();
+        std::fs::write(src.join("boundary.txt"), &large).unwrap();
+        std::fs::write(src.join("under.txt"), &large[..large.len() - 1]).unwrap();
+
+        let mut document =
+            crate::navigation::Document::load(root.to_owned(), Default::default()).unwrap();
+        let view = document.directory_view.as_mut().unwrap();
+        assert!(view.selected_path().unwrap().ends_with("boundary.txt"));
+        assert!(view.patch.is_empty());
+        select(view, "src");
+        assert!(view.patch.contains("+after"));
+        assert!(view.patch.contains("src/under.txt"));
+        assert!(!view.patch.contains("deleted [large].txt"));
+        assert!(!view.patch.contains("boundary.txt"));
+        assert!(view
+            .render(150, true)
+            .to_string()
+            .contains("Omitted 2 files"));
+
+        let full = document.open_directory_diff().unwrap();
+        assert!(full.source.contains("deleted [large].txt"));
+        assert!(full.source.contains("boundary.txt"));
+
+        let view = document.directory_view.as_mut().unwrap();
+        select(view, "boundary.txt");
+        assert!(view.patch.is_empty());
+        assert!(view
+            .render(150, true)
+            .to_string()
+            .contains("Omitted 1 file"));
+        assert!(matches!(
+            view.key(KeyCode::Char('d')).unwrap(),
+            Action::Preview
+        ));
+        assert!(
+            matches!(view.key(KeyCode::Enter).unwrap(), Action::Open(path) if path.ends_with("boundary.txt"))
+        );
     }
 
     #[test]

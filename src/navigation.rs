@@ -602,7 +602,7 @@ impl Document {
         );
         let mut next = Self::from_source(
             self.path.join("directory comparison.diff"),
-            view.patch().to_owned(),
+            view.comparison_patch()?,
             Default::default(),
         )?;
         next.title = Some(title);

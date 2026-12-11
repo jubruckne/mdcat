@@ -415,6 +415,10 @@ impl DiffView {
         self.heading = Some(heading);
     }
 
+    pub(crate) fn prepend_note(&mut self, note: String) {
+        self.metadata.insert(0, note);
+    }
+
     pub fn set_fold_markers_visible(&mut self, visible: bool) {
         self.show_fold_markers = visible;
     }
