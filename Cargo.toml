@@ -55,7 +55,7 @@ memmap2 = "0.9.12"
 half = "2.7.1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["fs", "term"] }
+nix = { version = "0.32", features = ["fs", "poll", "term"] }
 
 [dev-dependencies]
 similar-asserts = { workspace = true }

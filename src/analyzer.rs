@@ -59,9 +59,8 @@ fn restore_terminal() -> std::io::Result<()> {
     // Drain terminal output and discard queued input while the tty is still raw.
     #[cfg(unix)]
     let input = {
-        use nix::sys::termios::{tcdrain, tcflush, FlushArg};
-        let drained = tcdrain(std::io::stdout());
-        let flushed = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
+        let drained = nix::sys::termios::tcdrain(std::io::stdout()).map_err(std::io::Error::from);
+        let flushed = discard_terminal_input();
         drained.and(flushed)
     };
     let mode = disable_raw_mode();
@@ -69,6 +68,40 @@ fn restore_terminal() -> std::io::Result<()> {
     #[cfg(unix)]
     input?;
     mode
+}
+
+#[cfg(unix)]
+fn discard_terminal_input() -> std::io::Result<()> {
+    use nix::poll::{poll, PollFd, PollFlags};
+    use nix::sys::termios::{tcflush, FlushArg};
+    use std::{
+        os::fd::AsFd,
+        time::{Duration, Instant},
+    };
+
+    // tcdrain does not wait for the terminal emulator to process mode changes.
+    // Let in-flight reports arrive before the shell starts reading, with a cap
+    // so continuous input cannot delay exit indefinitely.
+    let tty = std::io::stdin();
+    let mut input = [PollFd::new(tty.as_fd(), PollFlags::POLLIN)];
+    let deadline = Instant::now() + Duration::from_millis(150);
+    loop {
+        tcflush(&tty, FlushArg::TCIFLUSH)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let timeout = remaining.as_millis().min(50) as u16;
+        match poll(&mut input, timeout) {
+            Ok(_)
+                if input[0]
+                    .revents()
+                    .is_some_and(|events| events.contains(PollFlags::POLLIN)) => {}
+            Err(nix::errno::Errno::EINTR) => {}
+            Ok(_) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 fn install_terminal_panic_hook() {
@@ -275,7 +308,10 @@ pub fn run(
             .resource_handler(resources),
     );
     #[cfg(unix)]
-    let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT])?;
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ])?;
     #[cfg(unix)]
     let mut interrupt_signal = None;
     #[cfg(unix)]

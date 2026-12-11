@@ -61,7 +61,25 @@ mod cli {
     #[cfg(unix)]
     #[test]
     fn viewer_restores_terminal_after_sigint() {
+        assert_viewer_restores_terminal(Some(("INT", signal_hook::consts::SIGINT)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn viewer_restores_terminal_after_sigterm() {
+        assert_viewer_restores_terminal(Some(("TERM", signal_hook::consts::SIGTERM)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn viewer_discards_late_input_on_quit() {
+        assert_viewer_restores_terminal(None);
+    }
+
+    #[cfg(unix)]
+    fn assert_viewer_restores_terminal(signal: Option<(&str, i32)>) {
         use std::fs::File;
+        use std::io::{BufRead, BufReader};
         use std::os::unix::process::ExitStatusExt;
         use std::time::{Duration, Instant};
 
@@ -92,24 +110,44 @@ mod cli {
             .unwrap();
 
         let mut terminal_output = Vec::new();
-        let mut interrupted = false;
+        let mut exiting = false;
+        let mut sent_late_input = false;
         let hidden_cursor = b"\x1b[?25l";
+        let disabled_paste = b"\x1b[?2004l";
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
             // The test holds the slave open to inspect its mode after the viewer exits.
             if let Err(error) = master.read_to_end(&mut terminal_output) {
                 assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
             }
-            if !interrupted
+            if !exiting
                 && terminal_output
                     .windows(hidden_cursor.len())
                     .any(|bytes| bytes == hidden_cursor)
             {
-                interrupted = Command::new("kill")
-                    .args(["-s", "INT", &child.id().to_string()])
-                    .status()
-                    .unwrap()
-                    .success();
+                if let Some((name, _)) = signal {
+                    assert!(Command::new("kill")
+                        .args(["-s", name, &child.id().to_string()])
+                        .status()
+                        .unwrap()
+                        .success());
+                } else {
+                    master.write_all(b"q\x1b").unwrap();
+                }
+                exiting = true;
+            }
+            if !sent_late_input
+                && terminal_output
+                    .windows(disabled_paste.len())
+                    .any(|bytes| bytes == disabled_paste)
+            {
+                // Simulate terminal input already in flight when reporting was disabled.
+                std::thread::sleep(Duration::from_millis(10));
+                if signal.is_none() {
+                    master.write_all(b"[A").unwrap();
+                }
+                master.write_all(b"\x1b[<35;17;6M\x1b[I").unwrap();
+                sent_late_input = true;
             }
             if let Some(status) = child.try_wait().unwrap() {
                 let _ = master.read_to_end(&mut terminal_output);
@@ -118,12 +156,16 @@ mod cli {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 child.wait().unwrap();
-                panic!("Viewer did not exit after SIGINT");
+                panic!("Viewer did not exit");
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert!(interrupted, "Viewer did not draw a frame");
-        assert_eq!(status.signal(), Some(signal_hook::consts::SIGINT));
+        assert!(exiting, "Viewer did not draw a frame");
+        if let Some((_, number)) = signal {
+            assert_eq!(status.signal(), Some(number));
+        } else {
+            assert!(status.success());
+        }
         let reset_position = |mode: u32| {
             let reset = format!("\x1b[?{mode}l");
             terminal_output
@@ -139,6 +181,11 @@ mod cli {
             .windows(6)
             .any(|bytes| bytes == b"\x1b[?25h"));
         assert_eq!(tcgetattr(&slave).unwrap(), original_mode);
+        assert!(sent_late_input, "Did not send delayed input during cleanup");
+        master.write_all(b"shell input\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(&slave).read_line(&mut line).unwrap();
+        assert_eq!(line, "shell input\n");
     }
 
     #[test]
