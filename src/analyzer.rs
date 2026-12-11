@@ -311,6 +311,7 @@ pub fn run(
         let mut selected: Option<String> = None;
         let mut mouse_position = None;
         let mut code_hover = crate::code_hover::Hover::default();
+        let mut pending_symbol_click = None;
         let mut hover_source: std::sync::Arc<str> = "".into();
         let mut hover_source_path = None;
         let mut hover_first_row = None;
@@ -1399,6 +1400,8 @@ pub fn run(
             if is_interrupt_key(&event) {
                 break;
             }
+            // Only a release immediately after the press can activate a symbol.
+            let pressed_symbol = pending_symbol_click.take();
             let find_interactive = search.open
                 && link_picker.is_none()
                 && !query.open
@@ -1598,16 +1601,6 @@ pub fn run(
                         mouse.row,
                         matches!(mouse.kind, MouseEventKind::ScrollDown),
                     ) => {}
-                Event::Mouse(mouse)
-                    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                        && code_hover.destination_at(mouse.column, mouse.row).is_some() =>
-                {
-                    open_target = code_hover
-                        .destination_at(mouse.column, mouse.row)
-                        .map(str::to_owned);
-                    code_hover.dismiss();
-                    selection = crate::text_selection::Selection::default();
-                }
                 Event::Mouse(mouse) if code_hover.contains(mouse.column, mouse.row) => {}
                 Event::FocusLost => {
                     code_hover.dismiss();
@@ -2507,6 +2500,11 @@ pub fn run(
                             && mouse.row > area.y
                             && mouse.row < area.bottom().saturating_sub(1) =>
                     {
+                        if mouse.modifiers.is_empty() {
+                            pending_symbol_click = code_hover
+                                .destination_at(mouse.column, mouse.row)
+                                .map(|target| ((mouse.column, mouse.row), target.to_owned()));
+                        }
                         selection.start(
                             crate::text_selection::Point::at(
                                 mouse.column,
@@ -2546,6 +2544,12 @@ pub fn run(
                                     Err(error) => format!(" Could not copy selection: {error:#} "),
                                 };
                             }
+                        } else if let Some((_, target)) = pressed_symbol.filter(|(position, _)| {
+                            *position == (mouse.column, mouse.row) && mouse.modifiers.is_empty()
+                        }) {
+                            open_target = Some(target);
+                            code_hover.dismiss();
+                            selection = crate::text_selection::Selection::default();
                         } else if mouse.column >= area.x + 2
                             && mouse.column < area.right().saturating_sub(2)
                             && mouse.row > area.y
