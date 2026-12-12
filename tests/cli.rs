@@ -201,6 +201,21 @@ mod cli {
     }
 
     #[test]
+    fn unknown_binary_files_render_as_safe_hex_dumps() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["data", "data.other", "data.tsv", "data.png", "data.parquet"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [0, 0x41, 0x1b, 0xff]).unwrap();
+            let output = cargo_mdcat().arg(&path).output().unwrap();
+            assert!(output.status.success(), "{name}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.starts_with("00000000  00 41 1B FF"), "{name} {text:?}");
+            assert!(text.ends_with("|.A..|\n"));
+            assert!(!text.contains('\x1b'));
+        }
+    }
+
+    #[test]
     fn tsv_renders_literal_cells_and_keeps_columns_from_ragged_rows() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("audit.TSV");

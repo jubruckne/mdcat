@@ -27,6 +27,20 @@ Each 30 ms step scrolls 1 line for up to 99 selected rows, 2 lines for 100–512
 selected rows, and 4 lines for more than 512 selected rows.
 Images appear as text fallbacks in this mode.
 
+Files containing binary control bytes or invalid UTF-8 open in a read-only hex viewer
+when no specialized reader can display them. The filename extension does not determine
+whether a file is binary. Redirected output produces a hex dump with printable ASCII.
+
+The default `x` mode shows hex and ASCII. Press `u` for unsigned integers, `i` for signed
+integers, or `f` for floating point to see each group's value alongside ASCII.
+Click a value to select its first byte, or use the arrow keys to move byte by byte.
+A dash marks an incomplete group at the end of the file.
+Use `1`, `2`, `4`, or `8` to set both the numeric width and the bytes per hex column
+(floats support 2, 4, or 8). Click or drag the scrollbar to move through the file.
+Press `e` to switch between little-endian and big-endian.
+Press `g`, type a hexadecimal offset and press Enter to jump. Home and End go to
+the first and last byte.
+
 Open a Parquet file with `mdcat data.parquet` to see its schema and numbered records.
 Scroll continuously with the mouse wheel, arrow keys or Page Up and Page Down.
 A background reader keeps 15 screenfuls buffered. A `+` after the line count means

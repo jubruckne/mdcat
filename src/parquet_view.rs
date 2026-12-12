@@ -21,7 +21,11 @@ fn open(path: &Path) -> Result<SerializedFileReader<File>> {
 
 /// Stream decoded records as JSON Lines.
 pub fn write_rows(path: &Path, mut out: impl Write) -> Result<()> {
-    let reader = open(path)?;
+    // Only fall back before emitting any JSON Lines.
+    let reader = match open(path) {
+        Err(error) if crate::binary::fallback(path, &error) => return Err(crate::binary::BinaryData.into()),
+        result => result?,
+    };
     for row in reader.get_row_iter(None)? {
         writeln!(out, "{}", row?.to_json_value())?;
     }

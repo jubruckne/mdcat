@@ -12,13 +12,13 @@
 #![deny(warnings, missing_docs, clippy::all)]
 #![deny(unsafe_code)]
 
+pub mod binary;
 pub mod gguf_view;
 pub mod graphviz;
 pub mod tsv;
 pub mod parquet_view;
 
 use std::borrow::Cow;
-use std::fs::File;
 use std::io::stdin;
 use std::io::{self, prelude::*, BufWriter};
 use std::path::{Path, PathBuf};
@@ -182,7 +182,7 @@ pub fn read_input<T: AsRef<str>>(filename: T) -> Result<(PathBuf, String)> {
             if let Some(artifact) = artifact {
                 buffer = artifact.into_document();
             } else {
-                File::open(&path)?.read_to_string(&mut buffer)?;
+                buffer = binary::read_text(&path)?;
             }
         }
         let base_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or(cd);
@@ -242,17 +242,24 @@ pub fn process_file(
     };
 
     let path = Path::new(filename);
+    let dump = |output: &mut Output| -> Result<()> {
+        binary::dump(path, BufWriter::new(output.writer())).or_else(ignore_broken_pipe)?;
+        Ok(())
+    };
     if parquet_view::matches(path) && path.is_file() {
-        return parquet_view::write_rows(path, BufWriter::new(output.writer())).or_else(|error| {
-            if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
-                Ok(())
-            } else {
-                Err(error)
-            }
-        });
+        let result = parquet_view::write_rows(path, BufWriter::new(output.writer()));
+        return match result {
+            Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => Ok(()),
+            Err(error) if error.is::<binary::BinaryData>() => dump(output),
+            result => result,
+        };
     }
     let dot_source = if graphviz::is_dot_path(path) {
-        let source = std::fs::read_to_string(path)?;
+        let source = match binary::read_text(path) {
+            Ok(source) => source,
+            Err(error) if error.is::<binary::BinaryData>() => return dump(output),
+            Err(error) => return Err(error),
+        };
         if settings.terminal_capabilities.image.is_none() {
             let mut sink = BufWriter::new(output.writer());
             sink.write_all(source.as_bytes())
@@ -264,6 +271,14 @@ pub fn process_file(
     } else {
         None
     };
+    if is_image_path(path) && path.is_file() {
+        let mut header = [0; 32];
+        let n = std::fs::File::open(path)?.read(&mut header)?;
+        if image::guess_format(&header[..n]).is_err()
+            && binary::read_text(path).is_err_and(|e| e.is::<binary::BinaryData>()) {
+            return dump(output);
+        }
+    }
     if dot_source.is_some() || is_image_path(path) {
         let path = path.canonicalize()?;
         let environment =
@@ -322,7 +337,11 @@ pub fn process_file(
         sink.flush()?;
         return Ok(());
     }
-    let (base_dir, input) = read_input(filename)?;
+    let (base_dir, input) = match read_input(filename) {
+        Ok(input) => input,
+        Err(error) if filename != "-" && binary::fallback(path, &error) => return dump(output),
+        Err(error) => return Err(error),
+    };
     event!(
         Level::TRACE,
         "Read input, using {} as base directory",

@@ -43,6 +43,7 @@ mod file_changes;
 mod find_files;
 mod git_directory;
 mod git_links;
+mod hex_view;
 mod history_view;
 mod image_view;
 mod json_view;

@@ -18,6 +18,7 @@ pub struct Document {
     pub language: Option<String>,
     pub json: Option<crate::json_view::JsonView>,
     pub diff: Option<crate::diff_view::DiffView>,
+    pub hex: Option<Box<crate::hex_view::HexView>>,
     pub parquet: Option<Box<mdcat::parquet_view::View>>,
     disassembly: Option<mdcat::build_view::Disassembly>,
     pub blame: Option<crate::blame_view::BlameView>,
@@ -142,7 +143,7 @@ impl Document {
             Self::load(path, options)?
         };
         if line.is_some() {
-            if document.is_directory || document.is_build_view || document.image.is_some() {
+            if document.is_directory || document.is_build_view || document.image.is_some() || document.hex.is_some() {
                 bail!("Source line references require a text file");
             }
             document.show_source(options);
@@ -152,7 +153,7 @@ impl Document {
 
     pub fn load(path: PathBuf, options: mdcat::RenderOptions) -> Result<Self> {
         let mut document = Self::load_file(path, options)?;
-        if document.is_directory || document.is_build_view {
+        if document.is_directory || document.is_build_view || document.hex.is_some() {
             return Ok(document);
         }
         if mdcat::graphviz::is_dot_path(&document.path) {
@@ -184,6 +185,18 @@ impl Document {
         if !metadata.is_file() {
             bail!("{} is not a regular file", path.display());
         }
+        match Self::load_regular(path.clone(), options, &metadata) {
+            Err(error) if mdcat::binary::fallback(&path, &error) => {
+                let view = crate::hex_view::HexView::open(&path)?;
+                let mut doc = Self::generated_markdown(path, String::new(), false, false)?;
+                doc.hex = Some(Box::new(view));
+                Ok(doc)
+            }
+            result => result,
+        }
+    }
+
+    fn load_regular(path: PathBuf, options: mdcat::RenderOptions, metadata: &std::fs::Metadata) -> Result<Self> {
         // The model is reopened for tensor exploration. Retain its resolved
         // location rather than carrying launch-directory components into that view.
         let path = if path
@@ -230,6 +243,7 @@ impl Document {
                 language: None,
                 json: None,
                 diff: None,
+                hex: None,
                 parquet: None,
                 disassembly: None,
                 image: Some(crate::image_view::ImageSource::Raster(image)),
@@ -251,7 +265,7 @@ impl Document {
             if let Some(artifact) = mdcat::build_view::render_artifact(&path, None)? {
                 return Self::generated_markdown(path, artifact.markdown, false, true);
             }
-            std::fs::read_to_string(&path)
+            mdcat::binary::read_text(&path)
                 .with_context(|| format!("Failed to read {}", path.display()))?
         };
         if source.contains('\0') {
@@ -263,7 +277,7 @@ impl Document {
                 document.file_changes = crate::file_changes::FileChanges::new(
                     &document.path,
                     root,
-                    &metadata,
+                    metadata,
                     document.json.is_some(),
                 );
             }
@@ -408,6 +422,7 @@ impl Document {
             original_view: None,
             commits,
             diff,
+            hex: None,
             parquet: None,
             disassembly: None,
             image: None,
@@ -594,6 +609,7 @@ impl Document {
             language: None,
             json: None,
             diff: None,
+            hex: None,
             parquet: None,
             disassembly: None,
             image: None,
@@ -649,7 +665,7 @@ impl Document {
                 .context("No Git repository for this directory")?
                 .git_scope()
         } else {
-            if self.image.is_some() || !self.path.is_file() {
+            if self.image.is_some() || self.hex.is_some() || !self.path.is_file() {
                 bail!("History requires a tracked text file or a Git directory");
             }
             (
@@ -705,7 +721,7 @@ impl Document {
     }
 
     pub fn open_blame(&self) -> Result<Self> {
-        if self.is_directory || self.is_build_view || self.image.is_some() || !self.path.is_file() {
+        if self.is_directory || self.is_build_view || self.image.is_some() || self.hex.is_some() || !self.path.is_file() {
             bail!("Git blame requires a tracked text file");
         }
         let root = self
@@ -729,6 +745,7 @@ impl Document {
             language: Some(self.language.clone().unwrap_or_else(|| "md".into())),
             json: None,
             diff: None,
+            hex: None,
             parquet: None,
             disassembly: None,
             blame: Some(blame),
@@ -855,6 +872,7 @@ impl Document {
             tensor: None,
             original_view: None,
             diff: Some(crate::diff_view::DiffView::parse(&source)),
+            hex: None,
             parquet: None,
             disassembly: None,
             image: None,
@@ -1568,7 +1586,7 @@ mod tests {
     }
 
     #[test]
-    fn text_and_source_files_preserve_content_and_binary_files_are_rejected() {
+    fn text_and_source_files_preserve_content_and_binary_files_use_hex() {
         let dir = tempfile::tempdir().unwrap();
         for extension in ["txt", "json", "c", "cpp", "h", "py", "sh"] {
             let path = dir.path().join(format!("example.{extension}"));
@@ -1596,9 +1614,15 @@ mod tests {
         }
         let path = dir.path().join("binary.dat");
         std::fs::write(&path, b"abc\0xyz").unwrap();
-        assert!(Document::load(path.clone(), Default::default()).is_err());
-        std::fs::write(&path, [0xff, 0xfe]).unwrap();
-        assert!(Document::load(path, Default::default()).is_err());
+        assert!(Document::load(path, Default::default()).unwrap().hex.is_some());
+        for name in ["no_extension", "unknown.bin", "wrong.json", "data.tsv", "data.dot", "wrong.png", "wrong.parquet"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [0xff, 0xfe]).unwrap();
+            assert!(Document::load(path, Default::default()).unwrap().hex.is_some(), "{name}");
+        }
+        let path = dir.path().join("text.bin");
+        std::fs::write(&path,"hello 界").unwrap();
+        assert!(Document::load(path, Default::default()).unwrap().hex.is_none());
     }
 
     #[test]

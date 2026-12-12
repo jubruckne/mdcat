@@ -487,6 +487,12 @@ pub fn run(
             if let Some(json) = document.json.as_mut() {
                 json.prepare_for_height(height);
             }
+            if let Some(hex) = document.hex.as_mut() {
+                if hex.resize(usize::from(width), height) {
+                    rendered_width = None;
+                }
+                scroll = 0;
+            }
             if let Some(tensor) = document.tensor.as_mut() {
                 let normalization_changed = tensor.update_normalization();
                 if tensor.resize(usize::from(area.width.saturating_sub(4)), height)
@@ -587,26 +593,35 @@ pub fn run(
                     theme: settings.theme.clone(),
                     syntax_theme: settings.syntax_theme.clone(),
                 };
-                (text, links) = render_document_with_selection_metadata(
-                    &document,
-                    &document.input,
-                    &settings,
-                    resources,
-                    options,
-                    table_width,
-                    &mut table_bounds,
-                    &mut table_rows,
-                    &table_sorts,
-                    document
-                        .shows_working_tree_status()
-                        .then_some(&mut rendered_source_rows),
-                )?;
+                if let Some(hex) = document.hex.as_mut() {
+                    table_bounds.clear();
+                    table_rows.clear();
+                    links.clear();
+                    text = hex.render(settings.theme.is_dark, no_colour)?;
+                } else {
+                    (text, links) = render_document_with_selection_metadata(
+                        &document,
+                        &document.input,
+                        &settings,
+                        resources,
+                        options,
+                        table_width,
+                        &mut table_bounds,
+                        &mut table_rows,
+                        &table_sorts,
+                        document
+                            .shows_working_tree_status()
+                            .then_some(&mut rendered_source_rows),
+                    )?;
+                }
                 markdown_table_bounds = table_bounds
                     .iter()
                     .filter(|(_, ranges)| !ranges.is_empty())
                     .cloned()
                     .collect();
-                crate::table_chart::add_text_tables(&text, &mut table_bounds);
+                if document.hex.is_none() {
+                    crate::table_chart::add_text_tables(&text, &mut table_bounds);
+                }
                 text_table_bounds = table_bounds
                     .iter()
                     .filter(|(row, _)| {
@@ -643,7 +658,7 @@ pub fn run(
                         search.first_at_or_after(line);
                     }
                 }
-                if no_colour {
+                if no_colour && document.hex.is_none() {
                     for line in &mut text.lines {
                         line.style = Style::default();
                         for span in &mut line.spans {
@@ -1009,10 +1024,15 @@ pub fn run(
                 .tensor
                 .as_ref()
                 .map(|view| view.coordinates())
+                .or_else(|| document.hex.as_ref().map(|view| view.position()))
                 .unwrap_or_else(|| {
                     let more = if document.parquet.as_ref().is_some_and(|v| v.has_more()) { "+" } else { "" };
                     format!("{} / {}{more}", (scroll + 1).min(content_height), content_height)
                 });
+            // The hex document renders only the current screen, but its scrollbar
+            // covers all byte rows and excludes the fixed column header.
+            let (bar_position, bar_max, bar_height) = document.hex.as_ref()
+                .map_or((scroll, max_scroll, height), |hex| hex.scrollbar());
             terminal.draw(|frame| {
                 // Each fixed child covers its parent's body, leaving its title bar visible.
                 for (index, (parent, position, _)) in history.iter().skip(first_parent).enumerate() {
@@ -1221,6 +1241,8 @@ pub fn run(
                         " Click commit: diff · Ctrl+F: search "
                     } else if let Some(mode) = document.diff.as_ref().and_then(|diff| diff.view_mode()) {
                         if mode == "full" { " Full files · v: changed sections · c/e: fold/expand " } else { " Changed sections · v: full files · c/e: fold/expand " }
+                    } else if let Some(hex) = &document.hex {
+                        hex.footer()
                     } else if document.parquet.is_some() {
                         " ↑↓: scroll · Home/End: first/last · Ctrl+F: find "
                     } else if document.json.is_some() {
@@ -1290,16 +1312,16 @@ pub fn run(
                 if let Some(view) = &document.directory_view {
                     view.draw_decorations(frame, area, no_colour);
                     view.highlight_selection(frame, area);
-                } else if max_scroll > 0 && area.width >= 5 && area.height > 2 {
+                } else if bar_max > 0 && area.width >= 5 && area.height > 2 {
                     let track = ratatui::layout::Rect::new(
                         area.right() - 2,
                         area.y + 1,
                         1,
                         area.height - 2,
                     );
-                    let mut state = ScrollbarState::new(max_scroll + 1)
-                        .position(scroll)
-                        .viewport_content_length(height);
+                    let mut state = ScrollbarState::new(bar_max + 1)
+                        .position(bar_position)
+                        .viewport_content_length(bar_height);
                     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
                         .begin_symbol(None)
                         .end_symbol(None)
@@ -1587,7 +1609,10 @@ pub fn run(
                     let last = batch.last().unwrap();
                     mouse_position = Some((last.column, last.row));
                     let steps = batch.iter().filter_map(|mouse| wheel_step(mouse.kind));
-                    if let Some(view) = document.tensor.as_mut() {
+                    if let Some(view) = document.hex.as_mut() {
+                        view.wheel(steps);
+                        rendered_width = None;
+                    } else if let Some(view) = document.tensor.as_mut() {
                         view.wheel(steps);
                         rendered_width = None;
                     } else if let Some(view) = document.directory_view.as_mut() {
@@ -1615,6 +1640,47 @@ pub fn run(
                             document.json.as_mut(),
                             steps,
                         );
+                    }
+                }
+                Event::Key(key) if key.kind != KeyEventKind::Release && document.hex.is_some() => {
+                    let hex = document.hex.as_mut().unwrap();
+                    if !hex.editing() && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc | KeyCode::Backspace) {
+                        if history.is_empty() && document.original_view.is_none() {
+                            break;
+                        }
+                        go_back = true;
+                    } else {
+                        hex.key(key.code);
+                        rendered_width = None;
+                    }
+                }
+                Event::Mouse(mouse) if document.hex.is_some() => {
+                    let hex = document.hex.as_mut().unwrap();
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left)
+                            if bar_max > 0 && area.width >= 5 && area.height > 2
+                                && mouse.column == area.right() - 2
+                                && mouse.row > area.y && mouse.row < area.bottom() - 1 =>
+                        {
+                            dragging_scrollbar = true;
+                            hex.scroll_to(scrollbar_position(mouse.row, area, bar_max));
+                            rendered_width = None;
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) if dragging_scrollbar => {
+                            hex.scroll_to(scrollbar_position(mouse.row, area, bar_max));
+                            rendered_width = None;
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => dragging_scrollbar = false,
+                        MouseEventKind::Down(MouseButton::Left)
+                            if mouse.column >= area.x + 2 && mouse.row > area.y =>
+                        {
+                            hex.click(
+                                usize::from(mouse.column - area.x - 2),
+                                usize::from(mouse.row - area.y - 1),
+                            );
+                            rendered_width = None;
+                        }
+                        _ => {}
                     }
                 }
                 Event::Key(key)
