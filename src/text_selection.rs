@@ -3,11 +3,36 @@
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
-    text::Text,
+    text::{Line, Text},
     Frame,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// Random access for selection and Find, including documents rendered on demand.
+pub trait Lines {
+    fn len(&self) -> usize;
+    fn get(&self, index: usize) -> Option<std::borrow::Cow<'_, Line<'_>>>;
+}
+
+impl Lines for Text<'_> {
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+    fn get(&self, index: usize) -> Option<std::borrow::Cow<'_, Line<'_>>> {
+        self.lines.get(index).map(std::borrow::Cow::Borrowed)
+    }
+}
+
+impl Lines for mdcat::parquet_view::View {
+    fn len(&self) -> usize {
+        self.height()
+    }
+    fn get(&self, index: usize) -> Option<std::borrow::Cow<'_, Line<'_>>> {
+        self.lookup(index)
+            .map(|s| std::borrow::Cow::Owned(Line::raw(s)))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Point {
@@ -249,18 +274,15 @@ impl Selection {
         ))
     }
 
-    pub fn contents(&self, text: &Text<'_>) -> String {
+    pub fn contents(&self, text: &dyn Lines) -> String {
         let mut rows = Vec::new();
         let (Some(anchor), Some(head)) = (self.anchor, self.head) else {
             return String::new();
         };
-        for row in anchor.row.min(head.row)
-            ..=anchor
-                .row
-                .max(head.row)
-                .min(text.lines.len().saturating_sub(1))
+        for row in
+            anchor.row.min(head.row)..=anchor.row.max(head.row).min(text.len().saturating_sub(1))
         {
-            let Some(line) = text.lines.get(row) else {
+            let Some(line) = text.get(row) else {
                 break;
             };
             if self.table_column.is_some() && !self.table_rows.contains(&row) {
@@ -294,15 +316,11 @@ impl Selection {
         rows.join("\n")
     }
 
-    pub fn highlight(&self, frame: &mut Frame<'_>, text: &Text<'_>, area: Rect, scroll: usize) {
+    pub fn highlight(&self, frame: &mut Frame<'_>, text: &dyn Lines, area: Rect, scroll: usize) {
         let width = usize::from(area.width.saturating_sub(4));
-        for (index, line) in text
-            .lines
-            .iter()
-            .enumerate()
-            .skip(scroll)
-            .take(usize::from(area.height.saturating_sub(2)))
-        {
+        let end = scroll + usize::from(area.height.saturating_sub(2));
+        for index in scroll..end.min(text.len()) {
+            let Some(line) = text.get(index) else { break };
             for (mut start, mut end) in self.ranges(index, line.width()) {
                 // Expand to whole graphemes, including wide characters and emoji.
                 let line = line.to_string();

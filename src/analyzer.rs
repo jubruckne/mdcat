@@ -559,6 +559,10 @@ pub fn run(
                     None => width.min(80),
                 }
             };
+            let parquet_width = usize::from(width.min(table_width));
+            if let Some(view) = document.parquet.as_mut() {
+                view.update(&mut scroll, parquet_width, height, !search.query.is_empty())?;
+            }
             if rendered_width != Some((width, table_width)) {
                 document.fit_disassembly(size.width, width.min(table_width));
                 highlighted_changes = None;
@@ -634,7 +638,7 @@ pub fn run(
                     let selection = search
                         .selected_line()
                         .or_else(|| (search.open && pending_anchor.is_none()).then_some(scroll));
-                    search.rebuild(&text);
+                    search.rebuild(document.lines(&text));
                     if let Some(line) = selection {
                         search.first_at_or_after(line);
                     }
@@ -766,7 +770,8 @@ pub fn run(
                     continue;
                 }
             }
-            let content_height = image_height.unwrap_or(text.lines.len());
+            let indexed_scroll = scroll;
+            let content_height = image_height.unwrap_or_else(|| document.lines(&text).len());
             let base_max_scroll = content_height.saturating_sub(height.max(1));
             let extra_scroll = crate::table_chart::pinned_header(
                 &text,
@@ -782,7 +787,7 @@ pub fn run(
                 .pending_until
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
-                if let Some(line) = search.finish_pending(&text).filter(|_| search.focused) {
+                if let Some(line) = search.finish_pending(document.lines(&text)).filter(|_| search.focused) {
                     scroll = source_line_scroll(line, height).min(max_scroll);
                     if let Some(json) = document.json.as_mut() {
                         json.select_row(line);
@@ -827,6 +832,11 @@ pub fn run(
                         std::time::Instant::now(),
                     )
                     .saturating_sub(offset);
+            }
+            if scroll != indexed_scroll {
+                if let Some(view) = document.parquet.as_mut() {
+                    view.update(&mut scroll, parquet_width, height, false)?;
+                }
             }
             let pinned_header = document
                 .diff
@@ -1000,7 +1010,8 @@ pub fn run(
                 .as_ref()
                 .map(|view| view.coordinates())
                 .unwrap_or_else(|| {
-                    format!("{} / {}", (scroll + 1).min(content_height), content_height)
+                    let more = if document.parquet.as_ref().is_some_and(|v| v.has_more()) { "+" } else { "" };
+                    format!("{} / {}{more}", (scroll + 1).min(content_height), content_height)
                 });
             terminal.draw(|frame| {
                 // Each fixed child covers its parent's body, leaving its title bar visible.
@@ -1023,21 +1034,33 @@ pub fn run(
                 }
                 frame.render_widget(Clear, area);
                 // Slice with usize so documents beyond 65,535 lines remain navigable.
-                let visible = Text::from(
-                    std::iter::repeat_n(Line::default(), table_pin.map_or(0, |(_, lines)| lines)).chain(text.lines
-                        .iter()
-                        .skip(table_body_scroll)
-                        .take(height.saturating_sub(table_pin.map_or(0, |(_, lines)| lines)))
-                        .enumerate()
-                        .map(|(index, line)| {
-                            if index == 0 && crate::table_chart::is_closing_rule_at_top(&text, &table_bounds, table_body_scroll) {
-                                Line::default()
-                            } else {
-                                line.clone()
-                            }
-                        }))
-                        .collect::<Vec<_>>(),
-                );
+                let visible = if let Some(view) = document.parquet.as_ref() {
+                    let lines = (scroll..(scroll + height).min(view.height())).map(|i| {
+                        let line = Line::raw(view.line(i).unwrap_or_default());
+                        if view.heading(i) && !no_colour {
+                            line.style(Style::default().fg(Color::Cyan).add_modifier(ratatui::style::Modifier::BOLD))
+                        } else {
+                            line
+                        }
+                    });
+                    Text::from(lines.collect::<Vec<_>>())
+                } else {
+                    Text::from(
+                        std::iter::repeat_n(Line::default(), table_pin.map_or(0, |(_, lines)| lines)).chain(text.lines
+                            .iter()
+                            .skip(table_body_scroll)
+                            .take(height.saturating_sub(table_pin.map_or(0, |(_, lines)| lines)))
+                            .enumerate()
+                            .map(|(index, line)| {
+                                if index == 0 && crate::table_chart::is_closing_rule_at_top(&text, &table_bounds, table_body_scroll) {
+                                    Line::default()
+                                } else {
+                                    line.clone()
+                                }
+                            }))
+                            .collect::<Vec<_>>(),
+                    )
+                };
                 let title = &titles[history.len()];
                 let mut block = document_block_with_position(title, &position_indicator, no_colour, true);
                 if show_working_tree_status {
@@ -1146,7 +1169,7 @@ pub fn run(
                     table_body_scroll,
                     no_colour,
                 );
-                selection.highlight(frame, &text, selection_area, selection_scroll);
+                selection.highlight(frame, document.lines(&text), selection_area, selection_scroll);
                 if let Some(row) = pinned_header {
                     if let Some(header) = text.lines.get(row) {
                         frame.render_widget(Paragraph::new(header.clone()), ratatui::layout::Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), 1));
@@ -1198,6 +1221,8 @@ pub fn run(
                         " Click commit: diff · Ctrl+F: search "
                     } else if let Some(mode) = document.diff.as_ref().and_then(|diff| diff.view_mode()) {
                         if mode == "full" { " Full files · v: changed sections · c/e: fold/expand " } else { " Changed sections · v: full files · c/e: fold/expand " }
+                    } else if document.parquet.is_some() {
+                        " ↑↓: scroll · Home/End: first/last · Ctrl+F: find "
                     } else if document.json.is_some() {
                         " Enter: fold · c/e: fold/expand all · Ctrl+F: find "
                     } else if document.is_formatted() {
@@ -1318,7 +1343,7 @@ pub fn run(
                     }
                 }
                 if search.open {
-                    search.draw_popup(frame, bounds, &text, no_colour, settings.theme.is_dark);
+                    search.draw_popup(frame, bounds, document.lines(&text), no_colour, settings.theme.is_dark);
                 }
                 if response.visible {
                     response.draw(frame);
@@ -2094,6 +2119,7 @@ pub fn run(
                 {
                     if document.is_directory
                         || document.is_build_view
+                        || document.parquet.is_some()
                         || document.image.is_some()
                         || !document.path.is_file()
                     {
@@ -2353,7 +2379,13 @@ pub fn run(
                         scroll = scroll.saturating_sub(height.max(1))
                     }
                     KeyCode::Home | KeyCode::Char('g') => scroll = 0,
-                    KeyCode::End | KeyCode::Char('G') => scroll = max_scroll,
+                    KeyCode::End | KeyCode::Char('G') => {
+                        if let Some(view) = document.parquet.as_mut() {
+                            scroll = view.end()?;
+                        } else {
+                            scroll = max_scroll;
+                        }
+                    }
                     _ => {}
                 },
                 Event::Mouse(_) if query.open => {}
@@ -2573,7 +2605,7 @@ pub fn run(
                         ));
                         selection.dragging = false;
                         if selection.active() {
-                            let contents = selection.contents(&text);
+                            let contents = selection.contents(document.lines(&text));
                             if !contents.is_empty() {
                                 status = match crate::text_selection::copy(&contents) {
                                     Ok(()) => " Selection copied · Esc: clear ".into(),
@@ -2675,7 +2707,7 @@ pub fn run(
             }
             if clicked_nearby_result || matches!(find_action, Some(FindAction::Accept)) {
                 if search.pending_until.is_some() {
-                    find_target = search.finish_pending(&text);
+                    find_target = search.finish_pending(document.lines(&text));
                 }
                 if let Some(hit) = search.nearby_hit() {
                     find_action = None;
@@ -2709,7 +2741,7 @@ pub fn run(
                     FindAction::Cancel => {
                         search.pending_until = None;
                         search.query.clone_from(&search.original_query);
-                        search.rebuild(&text);
+                        search.rebuild(document.lines(&text));
                         search.current = search
                             .original_current
                             .filter(|index| *index < search.matches.len());
@@ -3277,7 +3309,7 @@ impl Search {
         self.pending_until = delay.map(|ms| now + std::time::Duration::from_millis(ms));
     }
 
-    fn finish_pending(&mut self, text: &Text<'_>) -> Option<usize> {
+    fn finish_pending(&mut self, text: &dyn crate::text_selection::Lines) -> Option<usize> {
         self.pending_until = None;
         self.rebuild(text);
         self.first_at_or_after(self.start_scroll)
@@ -3345,7 +3377,7 @@ impl Search {
         false
     }
 
-    fn rebuild(&mut self, text: &Text<'_>) {
+    fn rebuild(&mut self, text: &dyn crate::text_selection::Lines) {
         self.matches.clear();
         self.results.clear();
         self.current = None;
@@ -3355,7 +3387,8 @@ impl Search {
         let Ok(pattern) = crate::find_files::literal_pattern(&self.query) else {
             return;
         };
-        for (line, text) in text.lines.iter().enumerate() {
+        for line in 0..text.len() {
+            let Some(text) = text.get(line) else { continue };
             let first = self.matches.len();
             let content = text
                 .spans
@@ -3496,7 +3529,7 @@ impl Search {
         &mut self,
         frame: &mut ratatui::Frame<'_>,
         bounds: ratatui::layout::Rect,
-        text: &Text<'_>,
+        text: &dyn crate::text_selection::Lines,
         no_colour: bool,
         dark: bool,
     ) {
@@ -3593,7 +3626,7 @@ impl Search {
         &self,
         index: usize,
         selected: bool,
-        text: &Text<'_>,
+        text: &dyn crate::text_selection::Lines,
         width: usize,
         no_colour: bool,
         hint_style: Style,
@@ -3613,8 +3646,8 @@ impl Search {
             let (row, start, end) = self.matches[first];
             return Some(result(
                 row + 1,
-                text.lines.len().to_string().len(),
-                text.lines.get(row)?,
+                text.len().to_string().len(),
+                text.get(row)?.as_ref(),
                 start..end,
             ));
         }
@@ -5304,7 +5337,7 @@ fn render_document_with_selection_metadata(
     if let Some(tensor) = &document.tensor {
         return Ok((tensor.render(settings.theme.is_dark), Vec::new()));
     }
-    if document.image.is_some() {
+    if document.image.is_some() || document.parquet.is_some() {
         return Ok((Text::default(), Vec::new()));
     }
     if let Some(directory) = document.directory_view.as_ref() {

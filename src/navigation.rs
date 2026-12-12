@@ -18,6 +18,7 @@ pub struct Document {
     pub language: Option<String>,
     pub json: Option<crate::json_view::JsonView>,
     pub diff: Option<crate::diff_view::DiffView>,
+    pub parquet: Option<Box<mdcat::parquet_view::View>>,
     disassembly: Option<mdcat::build_view::Disassembly>,
     pub blame: Option<crate::blame_view::BlameView>,
     pub file_history: Option<crate::history_view::HistoryView>,
@@ -194,6 +195,12 @@ impl Document {
         } else {
             path
         };
+        if mdcat::parquet_view::matches(&path) {
+            let view = mdcat::parquet_view::View::open(&path)?;
+            let mut doc = Self::generated_markdown(path, String::new(), false, false)?;
+            doc.parquet = Some(Box::new(view));
+            return Ok(doc);
+        }
         if mdcat::is_image_path(&path) {
             let image = image::ImageReader::open(&path)
                 .with_context(|| format!("Failed to open {}", path.display()))?
@@ -223,6 +230,7 @@ impl Document {
                 language: None,
                 json: None,
                 diff: None,
+                parquet: None,
                 disassembly: None,
                 image: Some(crate::image_view::ImageSource::Raster(image)),
                 is_directory: false,
@@ -400,6 +408,7 @@ impl Document {
             original_view: None,
             commits,
             diff,
+            parquet: None,
             disassembly: None,
             image: None,
             is_directory: false,
@@ -545,6 +554,13 @@ impl Document {
         Ok(document)
     }
 
+    pub fn lines<'a>(&'a self, text: &'a ratatui::text::Text<'_>) -> &'a dyn crate::text_selection::Lines {
+        match self.parquet.as_deref() {
+            Some(view) => view,
+            None => text,
+        }
+    }
+
     fn generated_markdown(
         path: PathBuf,
         input: String,
@@ -578,6 +594,7 @@ impl Document {
             language: None,
             json: None,
             diff: None,
+            parquet: None,
             disassembly: None,
             image: None,
             is_directory,
@@ -712,6 +729,7 @@ impl Document {
             language: Some(self.language.clone().unwrap_or_else(|| "md".into())),
             json: None,
             diff: None,
+            parquet: None,
             disassembly: None,
             blame: Some(blame),
             file_history: None,
@@ -837,6 +855,7 @@ impl Document {
             tensor: None,
             original_view: None,
             diff: Some(crate::diff_view::DiffView::parse(&source)),
+            parquet: None,
             disassembly: None,
             image: None,
             is_directory: false,

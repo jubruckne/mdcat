@@ -15,6 +15,7 @@
 pub mod gguf_view;
 pub mod graphviz;
 pub mod tsv;
+pub mod parquet_view;
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -241,6 +242,15 @@ pub fn process_file(
     };
 
     let path = Path::new(filename);
+    if parquet_view::matches(path) && path.is_file() {
+        return parquet_view::write_rows(path, BufWriter::new(output.writer())).or_else(|error| {
+            if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        });
+    }
     let dot_source = if graphviz::is_dot_path(path) {
         let source = std::fs::read_to_string(path)?;
         if settings.terminal_capabilities.image.is_none() {

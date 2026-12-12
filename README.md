@@ -27,6 +27,13 @@ Each 30 ms step scrolls 1 line for up to 99 selected rows, 2 lines for 100–512
 selected rows, and 4 lines for more than 512 selected rows.
 Images appear as text fallbacks in this mode.
 
+Open a Parquet file with `mdcat data.parquet` to see its schema and numbered records.
+Scroll continuously with the mouse wheel, arrow keys or Page Up and Page Down.
+A background reader keeps 15 screenfuls buffered. A `+` after the line count means
+more text is available. End and Ctrl+F scan the remaining records. Decoded text
+over 8 MiB spills to a temporary file. Redirecting output or using `--no-browse` streams
+one JSON object per row.
+
 Press Ctrl+B on a tracked text file to switch the current window to Git blame. Each source
 line shows its commit hash, author, date, and line number; uncommitted lines are
 marked as working-tree changes. Author, date, and line number colors fade from

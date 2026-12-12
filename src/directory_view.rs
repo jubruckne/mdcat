@@ -1229,7 +1229,7 @@ impl DirectoryView {
         if let Some(area) = Self::selection_area(area) {
             self.text_selection.highlight(
                 frame,
-                &self.selection_text.borrow(),
+                &*self.selection_text.borrow(),
                 area,
                 self.preview_scroll.min(self.preview_max.get()) + 1,
             );
@@ -1259,7 +1259,7 @@ impl DirectoryView {
                         self.text_selection.dragging = false;
                         if self.text_selection.active() {
                             let contents =
-                                self.text_selection.contents(&self.selection_text.borrow());
+                                self.text_selection.contents(&*self.selection_text.borrow());
                             if !contents.is_empty() {
                                 crate::text_selection::copy(&contents)?;
                             }
@@ -1881,7 +1881,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            view.text_selection.contents(&view.selection_text.borrow()),
+            view.text_selection.contents(&*view.selection_text.borrow()),
             "old one"
         );
         assert!(view.clear_text_selection());

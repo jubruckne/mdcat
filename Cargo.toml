@@ -53,6 +53,7 @@ url = { workspace = true }
 terminal-colorsaurus = "1.0.3"
 memmap2 = "0.9.12"
 half = "2.7.1"
+parquet = { version = "57", default-features = false, features = ["snap", "zstd", "flate2-rust_backened", "brotli", "lz4", "json"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", features = ["fs", "poll", "term"] }
