@@ -29,7 +29,6 @@ pub struct Document {
     pub is_directory: bool,
     pub is_build_view: bool,
     pub directory_view: Option<crate::directory_view::DirectoryView>,
-    pub directory_changes: std::collections::HashSet<PathBuf>,
     pub file_changes: Option<crate::file_changes::FileChanges>,
     project_root: Option<PathBuf>,
     pub commits: crate::git_links::GitLinks,
@@ -250,7 +249,6 @@ impl Document {
                 is_directory: false,
                 is_build_view: false,
                 directory_view: None,
-                directory_changes: Default::default(),
                 file_changes: None,
                 commits: crate::git_links::GitLinks::new(project_root.clone()),
                 project_root,
@@ -429,7 +427,6 @@ impl Document {
             is_directory: false,
             is_build_view: false,
             directory_view: None,
-            directory_changes: Default::default(),
             file_changes: None,
             title,
             project_root,
@@ -564,7 +561,6 @@ impl Document {
             input.push_str("Empty directory.\n");
         }
         let mut document = Self::generated_markdown(path, input, true, false)?;
-        document.directory_changes = crate::git_directory::changed_entries(&document.path);
         document.directory_view = crate::directory_view::DirectoryView::load(&document.path).ok();
         Ok(document)
     }
@@ -616,7 +612,6 @@ impl Document {
             is_directory,
             is_build_view,
             directory_view: None,
-            directory_changes: Default::default(),
             file_changes: None,
             project_root,
             commits,
@@ -756,7 +751,6 @@ impl Document {
             is_directory: false,
             is_build_view: false,
             directory_view: None,
-            directory_changes: Default::default(),
             file_changes: None,
             project_root: self.project_root.clone(),
             commits: crate::git_links::GitLinks::new(Some(root.clone())),
@@ -879,7 +873,6 @@ impl Document {
             is_directory: false,
             is_build_view: false,
             directory_view: None,
-            directory_changes: Default::default(),
             file_changes: None,
             source,
             environment: Environment::for_local_directory(&root)?,

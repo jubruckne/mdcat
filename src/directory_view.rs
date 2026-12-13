@@ -2245,6 +2245,49 @@ mod tests {
     }
 
     #[test]
+    fn directory_status_colours_changed_files_and_their_parents_on_open_and_refresh() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let root = dir.path().canonicalize().unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(nested.join("tracked.txt"), "before\n").unwrap();
+        command(&root, &["add", "."]);
+        command(&root, &["commit", "-qm", "Add nested file"]);
+        std::fs::write(nested.join("tracked.txt"), "after\n").unwrap();
+        std::fs::write(root.join("new file.txt"), "new\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "ignored\n").unwrap();
+
+        let mut document =
+            crate::navigation::Document::load(root.clone(), Default::default()).unwrap();
+        let view = document.directory_view.as_mut().unwrap();
+        view.show_all().unwrap();
+        // The cursor has its own style. Keep it off the entries under test.
+        select(view, ".gitignore");
+        let colour = |view: &DirectoryView, name: &str| {
+            let row = view
+                .entries
+                .iter()
+                .position(|e| e.path.ends_with(name))
+                .unwrap();
+            view.render(80, true).lines[row].spans[0].style.fg
+        };
+        let changed = Some(Color::Rgb(250, 189, 47));
+        assert_eq!(colour(view, "nested"), changed);
+        assert_eq!(colour(view, "new file.txt"), changed);
+        assert_eq!(colour(view, "ignored.txt"), None);
+        assert_eq!(colour(view, "example.txt"), None);
+        let child = DirectoryView::load(&nested).unwrap();
+        assert!(child.relevant(&nested.join("tracked.txt")));
+
+        std::fs::write(nested.join("tracked.txt"), "before\n").unwrap();
+        std::fs::write(root.join("example.txt"), "edited\n").unwrap();
+        view.refresh().unwrap();
+        assert_eq!(colour(view, "nested"), None);
+        assert_eq!(colour(view, "example.txt"), changed);
+    }
+
+    #[test]
     fn directory_combines_staged_and_unstaged_changes_and_handles_other_file_states() {
         let (dir, _) = crate::git_links::tests::repository();
         let root = dir.path();

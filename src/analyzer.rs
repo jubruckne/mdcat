@@ -1125,9 +1125,6 @@ pub fn run(
                 }
 
                 let picker_target = link_picker.as_ref().and_then(LinkPicker::selected_target);
-                if document.is_directory && !no_colour {
-                    draw_directory_changes(frame, &document, &links, area, scroll);
-                }
                 let picker_link = picker_target.as_deref().and_then(|target| {
                     links
                         .iter()
@@ -2867,10 +2864,6 @@ pub fn run(
                     grep_snapshot = None;
                     grep_deadline = None;
                     document = previous;
-                    if document.is_directory {
-                        document.directory_changes =
-                            crate::git_directory::changed_entries(&document.path);
-                    }
                     if let Some(view) = document.directory_view.as_mut() {
                         view.set_marker_focus(true);
                         if let Err(error) = view.refresh() {
@@ -4955,47 +4948,6 @@ fn link_at(
     links
         .iter()
         .find(|link| link.line == line && column >= link.start && column < link.end)
-}
-
-fn draw_directory_changes(
-    frame: &mut ratatui::Frame<'_>,
-    document: &crate::navigation::Document,
-    links: &[pulldown_cmark_mdcat::ratatui::LinkRegion],
-    area: ratatui::layout::Rect,
-    scroll: usize,
-) {
-    let height = usize::from(area.height.saturating_sub(2));
-    let width = usize::from(area.width.saturating_sub(4));
-    let directory = document
-        .path
-        .canonicalize()
-        .unwrap_or_else(|_| document.path.clone());
-    for link in links {
-        if link.line < scroll || link.line >= scroll + height || link.start >= width {
-            continue;
-        }
-        let Ok(path) = document.destination(&link.target) else {
-            continue;
-        };
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        if !document.directory_changes.contains(&directory.join(name)) {
-            continue;
-        }
-        let end = link.end.min(width);
-        if end > link.start {
-            frame.buffer_mut().set_style(
-                ratatui::layout::Rect::new(
-                    area.x + 2 + link.start as u16,
-                    area.y + 1 + (link.line - scroll) as u16,
-                    (end - link.start) as u16,
-                    1,
-                ),
-                Style::default().fg(Color::Yellow),
-            );
-        }
-    }
 }
 
 // Locate the same approximate token position after whitespace and line breaks change.
@@ -7220,58 +7172,6 @@ mod tests {
                 .unwrap()
                 .target,
             "d"
-        );
-    }
-
-    #[test]
-    fn directory_git_changes_color_only_the_changed_entry() {
-        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap();
-        std::fs::write(path.join("changed.md"), "changed").unwrap();
-        std::fs::write(path.join("clean.md"), "clean").unwrap();
-        let mut document =
-            crate::navigation::Document::load(path.clone(), Default::default()).unwrap();
-        document.directory_changes.insert(path.join("changed.md"));
-        let syntax = two_face::syntax::extra_newlines();
-        let settings = Settings {
-            terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
-            terminal_size: Default::default(),
-            syntax_set: &syntax,
-            theme: Default::default(),
-            syntax_theme: None,
-        };
-        let (text, links) = render_document(
-            &document,
-            &document.input,
-            &settings,
-            &pulldown_cmark_mdcat::resources::NoopResourceHandler,
-            Default::default(),
-        )
-        .unwrap();
-        let changed = links
-            .iter()
-            .find(|link| link.target.ends_with("changed.md"))
-            .unwrap();
-        let clean = links
-            .iter()
-            .find(|link| link.target.ends_with("clean.md"))
-            .unwrap();
-        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
-        terminal
-            .draw(|frame| {
-                frame.render_widget(Paragraph::new(text.clone()), Rect::new(2, 1, 76, 18));
-                draw_directory_changes(frame, &document, &links, Rect::new(0, 0, 80, 20), 0);
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        assert_eq!(
-            buffer[(2 + changed.start as u16, 1 + changed.line as u16)].fg,
-            Color::Yellow
-        );
-        assert_ne!(
-            buffer[(2 + clean.start as u16, 1 + clean.line as u16)].fg,
-            Color::Yellow
         );
     }
 
