@@ -10,8 +10,6 @@ use std::iter::zip;
 
 use anstyle::{AnsiColor, Color, Style};
 use pulldown_cmark::{Alignment, CodeBlockKind, HeadingLevel};
-use syntect::highlighting::HighlightState;
-use syntect::parsing::{ParseState, ScopeStack};
 use textwrap::core::{display_width, Word};
 use url::Url;
 
@@ -22,7 +20,7 @@ use crate::references::*;
 use crate::render::data::{
     CurrentLine, CurrentTable, LinkReferenceDefinition, TableCell, TableFragment,
 };
-use crate::render::highlighting::highlighter;
+use crate::render::highlighting::SourceHighlighter;
 use crate::render::state::*;
 use crate::terminal::capabilities::{StyleCapability, TerminalCapabilities};
 use crate::terminal::osc::{clear_link, set_link_url};
@@ -361,18 +359,13 @@ pub fn write_start_code_block<W: Write>(
                     border_style,
                 }
                 .into()),
-                Some(syntax) => {
-                    let parse_state = ParseState::new(syntax);
-                    let highlight_state = HighlightState::new(highlighter(), ScopeStack::new());
-                    Ok(HighlightBlockAttrs {
-                        indent,
-                        highlight_state,
-                        parse_state,
-                        quote_depth,
-                        border_style,
-                    }
-                    .into())
+                Some(syntax) => Ok(HighlightBlockAttrs {
+                    highlighter: SourceHighlighter::new(syntax),
+                    indent,
+                    quote_depth,
+                    border_style,
                 }
+                .into()),
             }
         }
         (_, _) => Ok(LiteralBlockAttrs {

@@ -52,6 +52,7 @@ mod navigation;
 mod picker;
 mod query;
 mod scope_hint;
+mod source_highlight;
 mod table_chart;
 mod table_diff;
 mod tensor_normalization;
@@ -548,7 +549,7 @@ fn main() {
             let settings = Settings {
                 terminal_capabilities,
                 terminal_size,
-                syntax_set: &extra_newlines(),
+                syntax_set: pulldown_cmark_mdcat::ratatui::default_syntax_set(),
                 theme,
                 syntax_theme,
             };

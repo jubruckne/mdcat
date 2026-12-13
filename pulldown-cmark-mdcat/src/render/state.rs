@@ -4,10 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+use super::highlighting::SourceHighlighter;
 use anstyle::Style;
 use std::borrow::Borrow;
-use syntect::highlighting::HighlightState;
-use syntect::parsing::ParseState;
 
 /// Whether to add a margin.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -223,8 +222,7 @@ where
 /// Attributes for highlighted blocks, that is, code blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HighlightBlockAttrs {
-    pub(super) parse_state: ParseState,
-    pub(super) highlight_state: HighlightState,
+    pub(super) highlighter: SourceHighlighter,
     /// The indentation to apply to this code block.
     ///
     /// Code blocks in nested blocks such as quotes, lists, etc. gain an additional indent to align

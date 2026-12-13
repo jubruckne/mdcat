@@ -32,6 +32,7 @@ use syntect::parsing::SyntaxSet;
 use url::Url;
 
 use crate::references::UrlBase;
+pub use crate::render::highlighting::SourceHighlighter;
 use crate::render::math;
 use crate::resources::{NoopResourceHandler, ResourceUrlHandler};
 use crate::terminal::PixelSize;
@@ -41,8 +42,34 @@ use crate::{TerminalSize, Theme};
 static DEFAULT_SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static NOOP_RESOURCE_HANDLER: NoopResourceHandler = NoopResourceHandler;
 
-fn default_syntax_set() -> &'static SyntaxSet {
+/// The shared newline-aware syntax definitions used by the Ratatui renderer.
+pub fn default_syntax_set() -> &'static SyntaxSet {
     DEFAULT_SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
+}
+
+impl SourceHighlighter {
+    /// Highlight consecutive complete source lines, retaining state for the next batch.
+    /// Include the line endings, except on an unterminated final line.
+    pub fn highlight_lines<'a>(
+        &mut self,
+        lines: impl Iterator<Item = &'a str>,
+        syntax_set: &SyntaxSet,
+        theme: Option<&syntect::highlighting::Theme>,
+    ) -> Result<Vec<Line<'static>>> {
+        let configured = theme.map(crate::render::highlighting::highlighter_for);
+        let mut output = Vec::new();
+        let mut count = 0;
+        for line in lines {
+            self.write_line(&mut output, line, syntax_set, configured.as_ref())?;
+            count += 1;
+        }
+        let ansi =
+            std::str::from_utf8(&output).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        let (mut text, _, _, _) = ansi_to_linked_text_with_tables(ansi, None);
+        // TextBuilder also emits the empty row after a final newline.
+        text.lines.truncate(count);
+        Ok(text.lines)
+    }
 }
 
 /// How Ratatui image support should be configured.

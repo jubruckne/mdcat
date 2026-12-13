@@ -11,7 +11,47 @@ use std::{
     io::{Result, Write},
     sync::OnceLock,
 };
-use syntect::highlighting::{FontStyle, Highlighter, Style, Theme};
+use syntect::highlighting::{
+    FontStyle, HighlightIterator, HighlightState, Highlighter, Style, Theme,
+};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+
+/// Syntax and style state for consecutive lines of a single source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceHighlighter {
+    parser: ParseState,
+    styles: HighlightState,
+}
+
+impl SourceHighlighter {
+    /// Start at the beginning of a source file.
+    pub fn new(syntax: &SyntaxReference) -> Self {
+        Self {
+            parser: ParseState::new(syntax),
+            styles: HighlightState::new(highlighter(), ScopeStack::new()),
+        }
+    }
+
+    pub(crate) fn write_line(
+        &mut self,
+        writer: &mut impl Write,
+        line: &str,
+        syntax_set: &SyntaxSet,
+        configured: Option<&Highlighter<'_>>,
+    ) -> Result<()> {
+        let ops = self
+            .parser
+            .parse_line(line, syntax_set)
+            .map_err(std::io::Error::other)?;
+        let colors = configured.unwrap_or_else(|| highlighter());
+        let regions = HighlightIterator::new(&mut self.styles, &ops, line, colors);
+        if configured.is_some() {
+            write_as_rgb(writer, regions)
+        } else {
+            write_as_ansi(writer, regions)
+        }
+    }
+}
 
 static SOLARIZED_DARK_DUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/theme.dump"));
 static THEME: OnceLock<Theme> = OnceLock::new();

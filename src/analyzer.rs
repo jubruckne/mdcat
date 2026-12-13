@@ -339,6 +339,7 @@ pub fn run(
         let mut text_table_sorts = std::collections::HashMap::new();
         let mut table_sort_document = None;
         let mut rendered_width = None;
+        let mut highlights = crate::source_highlight::Highlights::new(no_colour);
         let mut scroll = 0usize;
         let mut dragging_scrollbar = false;
         let mut pinned_table_click = None;
@@ -569,7 +570,13 @@ pub fn run(
             if let Some(view) = document.parquet.as_mut() {
                 view.update(&mut scroll, parquet_width, height, !search.query.is_empty())?;
             }
-            if rendered_width != Some((width, table_width)) {
+            // Standalone source rows never wrap. A resize can keep the current
+            // spans and worker, but a document change always clears rendered_width.
+            if rendered_width.is_none()
+                || (rendered_width != Some((width, table_width))
+                    && !highlights.has_highlighted_rows())
+            {
+                highlights = crate::source_highlight::Highlights::new(no_colour);
                 document.fit_disassembly(size.width, width.min(table_width));
                 highlighted_changes = None;
                 let identity = (&document.path, &document.input);
@@ -612,6 +619,8 @@ pub fn run(
                         document
                             .shows_working_tree_status()
                             .then_some(&mut rendered_source_rows),
+                        // Background batches address rows in source order.
+                        text_table_sorts.is_empty().then_some(&mut highlights),
                     )?;
                 }
                 markdown_table_bounds = table_bounds
@@ -768,6 +777,8 @@ pub fn run(
                     )?;
                 }
                 rendered_width = Some((width, table_width));
+            } else if let Err(error) = highlights.update(&mut text) {
+                status = format!(" Highlighting failed: {error:#} ");
             }
             if grep_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 grep_deadline = None;
@@ -1387,9 +1398,10 @@ pub fn run(
                     picker.draw(frame, bounds, no_colour, background);
                 }
             })?;
-            let refresh_ms = if link_picker
-                .as_ref()
-                .is_some_and(|picker| picker.targets.is_empty())
+            let refresh_ms = if highlights.pending()
+                || link_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.targets.is_empty())
                 || zero_match_notice.is_some()
                 || response.visible
                     && (response.animating_caption()
@@ -5377,6 +5389,7 @@ fn render_document_with_table_width(
         &mut Vec::new(),
         &std::collections::HashMap::new(),
         None,
+        None,
     )
 }
 
@@ -5391,6 +5404,7 @@ fn render_document_with_selection_metadata(
     table_rows: &mut pulldown_cmark_mdcat::ratatui::TableRows,
     table_sorts: &std::collections::HashMap<usize, crate::table_chart::Sort>,
     mut source_rows: Option<&mut crate::file_changes::SourceRows>,
+    highlights: Option<&mut crate::source_highlight::Highlights>,
 ) -> Result<(
     Text<'static>,
     Vec<pulldown_cmark_mdcat::ratatui::LinkRegion>,
@@ -5477,6 +5491,11 @@ fn render_document_with_selection_metadata(
         return Ok((text, links));
     }
     if let Some(language) = &document.language {
+        if let Some(highlights) = highlights {
+            if let Some(text) = highlights.start(input, language, settings.syntax_theme.as_ref())? {
+                return Ok(discover_file_links(document, text, Vec::new()));
+            }
+        }
         let events = vec![
             MarkdownEvent::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
                 language.clone().into(),
@@ -7341,6 +7360,7 @@ mod tests {
             &mut rows,
             &sorts,
             Some(&mut sources),
+            None,
         )
         .unwrap();
         assert_eq!(rows.len(), 3);
@@ -7400,6 +7420,7 @@ mod tests {
             &mut table_rows,
             &sorts,
             Some(&mut sources),
+            None,
         )
         .unwrap();
         let ranges = crate::file_changes::project(&[6..7, 12..13], sources);
@@ -7451,6 +7472,7 @@ mod tests {
                 &mut tables,
                 &mut rows,
                 &std::collections::HashMap::new(),
+                None,
                 None,
             )
             .unwrap();
@@ -7520,6 +7542,7 @@ mod tests {
             &mut table_bounds,
             &mut table_rows,
             &sorts,
+            None,
             None,
         )
         .unwrap();
@@ -7604,6 +7627,7 @@ mod tests {
             &mut bounds,
             &mut Vec::new(),
             &std::collections::HashMap::new(),
+            None,
             None,
         )
         .unwrap();
@@ -8419,6 +8443,80 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert!(targets[0].ends_with("code.cpp"));
         assert!(targets[1].ends_with("code.h"));
+    }
+
+    #[test]
+    fn progressive_source_matches_full_render_across_multiline_comments_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tail.h"), "").unwrap();
+        let options = mdcat::RenderOptions::default();
+        let resources = pulldown_cmark_mdcat::resources::NoopResourceHandler;
+        let theme = two_face::theme::extra()
+            .get(two_face::theme::EmbeddedThemeName::GruvboxDark)
+            .clone();
+        for (ending, syntax_theme) in [("", None), ("\r\n", Some(theme))] {
+            let input = "\n".repeat(254)
+                + "int value = 2;\r\n/* comment\r\n"
+                + &"return 12;\r\n".repeat(256)
+                + "Ω needle */\r\n#include \"tail.h\""
+                + ending;
+            // Metal uses the C++ syntax without automatically running clang-format.
+            let document = crate::navigation::Document::from_source(
+                dir.path().join("source.metal"),
+                input,
+                options,
+            )
+            .unwrap();
+            let settings = Settings {
+                terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
+                terminal_size: Default::default(),
+                syntax_set: pulldown_cmark_mdcat::ratatui::default_syntax_set(),
+                theme: Default::default(),
+                syntax_theme,
+            };
+            let mut job = crate::source_highlight::Highlights::new(false);
+            let (mut text, links) = render_document_with_selection_metadata(
+                &document,
+                &document.input,
+                &settings,
+                &resources,
+                options,
+                80,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &std::collections::HashMap::new(),
+                None,
+                Some(&mut job),
+            )
+            .unwrap();
+            assert!(job.pending());
+            assert_eq!(text.lines[256], Line::raw("return 12;"));
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].line, 513);
+            let mut search = Search {
+                query: "needle".into(),
+                ..Default::default()
+            };
+            search.rebuild(&text);
+            assert_eq!(search.matches, [(512, 2, 8)]);
+
+            let (expected, _) =
+                render_document(&document, &document.input, &settings, &resources, options)
+                    .unwrap();
+            assert_eq!(text.lines.len(), expected.lines.len());
+            assert_eq!(text.lines[..256], expected.lines[..256]);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while job.pending() {
+                job.update(&mut text).unwrap();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            for (row, (actual, expected)) in text.lines.iter().zip(&expected.lines).enumerate() {
+                assert_eq!(actual, expected, "source row {row}");
+            }
+            search.rebuild(&text);
+            assert_eq!(search.matches, [(512, 2, 8)]);
+        }
     }
 
     #[test]

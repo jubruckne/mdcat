@@ -195,6 +195,9 @@ Line numbers beyond the file's end jump to its last line.
 Missing
 files and unsupported destinations show an error in the viewer. Local UTF-8 text files open here, including JSON, C/C++, headers, Python, GLSL, and Metal.
 Source files use syntax highlighting (C++ rules for Metal); plain text retains its literal content.
+For long source files, the viewer highlights the first 256 lines before opening and
+continues in 256-line batches in the background. You can scroll and search the whole
+file immediately. Lines farther down may briefly appear as plain text.
 Web links are not launched.
 Use an ordinary click, without Command, so Ghostty passes it to mdcat.
 The normal less pager keeps its existing behavior.

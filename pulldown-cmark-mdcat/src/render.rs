@@ -15,13 +15,12 @@ use pulldown_cmark::Tag;
 use pulldown_cmark::Tag::*;
 use pulldown_cmark::TagEnd;
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType};
-use syntect::highlighting::HighlightIterator;
 use syntect::util::LinesWithEndings;
 use textwrap::core::display_width;
 use tracing::{event, instrument, Level};
 use url::Url;
 
-use crate::render::highlighting::{highlighter, highlighter_for};
+use crate::render::highlighting::highlighter_for;
 use crate::resources::ResourceUrlHandler;
 use crate::terminal::capabilities::TerminalCapabilities;
 use crate::theme::CombineStyle;
@@ -29,7 +28,7 @@ use crate::{Environment, Settings, Theme};
 
 mod assembly;
 mod data;
-mod highlighting;
+pub(crate) mod highlighting;
 pub(crate) mod math;
 pub(crate) mod mermaid;
 mod state;
@@ -1099,29 +1098,15 @@ pub fn write_event<'a, W: Write>(
                 attrs.quote_depth,
                 attrs.border_style,
             );
+            let configured = settings.syntax_theme.as_ref().map(highlighter_for);
             for line in LinesWithEndings::from(&text) {
-                let ops = attrs
-                    .parse_state
-                    .parse_line(line, settings.syntax_set)
-                    .expect("syntect parsing shouldn't fail in mdcat");
                 write_indent(writer, attrs.indent)?;
-                match &settings.syntax_theme {
-                    Some(theme) => {
-                        let h = highlighter_for(theme);
-                        let regions =
-                            HighlightIterator::new(&mut attrs.highlight_state, &ops, line, &h);
-                        highlighting::write_as_rgb(writer, regions)?;
-                    }
-                    None => {
-                        let regions = HighlightIterator::new(
-                            &mut attrs.highlight_state,
-                            &ops,
-                            line,
-                            highlighter(),
-                        );
-                        highlighting::write_as_ansi(writer, regions)?;
-                    }
-                }
+                attrs.highlighter.write_line(
+                    writer,
+                    line,
+                    settings.syntax_set,
+                    configured.as_ref(),
+                )?;
                 write!(writer, "{}", prefix)?;
                 write_indent(writer, attrs.indent)?;
             }
