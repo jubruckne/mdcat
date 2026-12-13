@@ -126,3 +126,12 @@ tag-message = "mdcat {{version}}"
 sign-tag = true
 # Github CI does this for us.
 verify = false
+
+# Keep source locations for workspace backtraces without retaining separate
+# debug object files on macOS. Tests inherit the dev profile.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "off"
+
+[profile.dev.package."*"]
+debug = false
