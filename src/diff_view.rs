@@ -813,6 +813,19 @@ fn styled_wrap(
         .collect()
 }
 
+fn context_style(style: Style, muted: Style) -> Style {
+    // Blend toward the gutter's neutral tone without changing syntax modifiers.
+    match (style.fg, muted.fg) {
+        (Some(Color::Rgb(r, g, b)), Some(Color::Rgb(mr, mg, mb))) => {
+            let blend =
+                |color: u8, gray: u8| ((35 * u16::from(color) + 65 * u16::from(gray)) / 100) as u8;
+            style.fg(Color::Rgb(blend(r, mr), blend(g, mg), blend(b, mb)))
+        }
+        // The terminal chooses the actual colors for ANSI and plain text.
+        _ => style.add_modifier(Modifier::DIM),
+    }
+}
+
 fn pane(
     cell: Option<&Cell>,
     tokens: &[(usize, Style)],
@@ -835,7 +848,12 @@ fn pane(
     styled_wrap(&cell.text, body_width, 0, tokens, style)
         .into_iter()
         .enumerate()
-        .map(|(index, body)| {
+        .map(|(index, mut body)| {
+            if marker == " " {
+                for span in &mut body {
+                    span.style = context_style(span.style, muted);
+                }
+            }
             let number = if index == 0 {
                 format!("{:>digits$}{marker} ", cell.number)
             } else {
@@ -902,10 +920,64 @@ mod tests {
             assert_eq!(style("17").bg, None);
             assert!(style("17").fg.is_some());
             assert_ne!(style("return").fg, style("41").fg);
-            assert_eq!(style("17").fg, style("41").fg);
+            if width >= 24 {
+                assert_ne!(style("17").fg, style("41").fg);
+            } else {
+                assert_eq!(style("17").fg, style("41").fg);
+            }
             assert_eq!(style("41").fg, style("42").fg);
             assert_eq!(style("41").bg, before_style(true).bg);
             assert_eq!(style("42").bg, after_style(true).bg);
+        }
+    }
+
+    #[test]
+    fn only_side_by_side_context_is_muted_on_both_sides() {
+        let patch = "diff --git a/test.cpp b/test.cpp\n@@ -1,2 +1,2 @@\n return 17;\n-return 41;\n+return 42;\n";
+        let themes = two_face::theme::extra();
+        for (dark, theme) in [
+            (
+                true,
+                Some(themes.get(two_face::theme::EmbeddedThemeName::GruvboxDark)),
+            ),
+            (
+                false,
+                Some(themes.get(two_face::theme::EmbeddedThemeName::GruvboxLight)),
+            ),
+            (true, None),
+        ] {
+            let mut view = DiffView::parse(patch);
+            view.fold_all(false);
+            let text = view.render_with_theme(100, dark, theme);
+            let styles: Vec<_> = text
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .filter(|span| span.content.contains("return"))
+                .map(|span| span.style)
+                .collect();
+            let [left, right, removed, added] = styles.as_slice() else {
+                panic!("{styles:?}")
+            };
+            assert_eq!(left, right);
+            assert_eq!(left.bg, None);
+            assert_eq!(removed.fg, added.fg);
+            assert_eq!(removed.bg, before_style(dark).bg);
+            assert_eq!(added.bg, after_style(dark).bg);
+            assert!(!removed.add_modifier.contains(Modifier::DIM));
+            assert!(!added.add_modifier.contains(Modifier::DIM));
+            if theme.is_some() {
+                let chroma = |style: &Style| {
+                    let Some(Color::Rgb(r, g, b)) = style.fg else {
+                        panic!("{style:?}")
+                    };
+                    r.max(g).max(b) - r.min(g).min(b)
+                };
+                assert!(chroma(left) < chroma(added));
+                assert!(chroma(left) > 0);
+            } else {
+                assert!(left.add_modifier.contains(Modifier::DIM));
+            }
         }
     }
 
