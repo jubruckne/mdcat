@@ -24,6 +24,7 @@ pub struct Document {
     pub blame: Option<crate::blame_view::BlameView>,
     pub file_history: Option<crate::history_view::HistoryView>,
     pub tensor: Option<crate::tensor_view::TensorView>,
+    pub suspended_source: Option<Box<crate::source_highlight::SuspendedSource>>,
     pub original_view: Option<(Box<Document>, usize, Option<String>)>,
     pub image: Option<crate::image_view::ImageSource>,
     pub is_directory: bool,
@@ -54,6 +55,16 @@ pub fn source_line(fragment: &str) -> Option<usize> {
         .parse::<usize>()
         .ok()
         .filter(|line| *line > 0)
+}
+
+pub(crate) fn source_language(extension: &str) -> &str {
+    match extension {
+        "h" | "hpp" | "hh" | "hxx" | "cc" | "cxx" | "metal" => "cpp",
+        "py" => "python",
+        "gv" => "dot",
+        "txt" | "log" | "tsv" => "",
+        other => other,
+    }
 }
 
 impl Document {
@@ -237,6 +248,7 @@ impl Document {
                 blame: None,
                 file_history: None,
                 tensor: None,
+                suspended_source: None,
                 original_view: None,
                 environment,
                 language: None,
@@ -347,20 +359,7 @@ impl Document {
         }
         let markdown =
             ["md", "markdown", "mdown", "mkd", "mkdn", "gguf"].contains(&extension.as_str());
-        let language = if markdown {
-            None
-        } else {
-            Some(
-                match extension.as_str() {
-                    "h" | "hpp" | "hh" | "hxx" | "cc" | "cxx" | "metal" => "cpp",
-                    "py" => "python",
-                    "gv" => "dot",
-                    "txt" | "log" | "tsv" => "",
-                    other => other,
-                }
-                .to_owned(),
-            )
-        };
+        let language = (!markdown).then(|| source_language(&extension).to_owned());
         let (body, frontmatter) = if markdown {
             pulldown_cmark_mdcat::split_frontmatter(&source)
         } else {
@@ -417,6 +416,7 @@ impl Document {
             blame: None,
             file_history: None,
             tensor: None,
+            suspended_source: None,
             original_view: None,
             commits,
             diff,
@@ -596,6 +596,7 @@ impl Document {
             blame: None,
             file_history: None,
             tensor: None,
+            suspended_source: None,
             original_view: None,
             path,
             title: None,
@@ -746,6 +747,7 @@ impl Document {
             blame: Some(blame),
             file_history: None,
             tensor: None,
+            suspended_source: None,
             original_view: None,
             image: None,
             is_directory: false,
@@ -864,6 +866,7 @@ impl Document {
             blame: None,
             file_history: None,
             tensor: None,
+            suspended_source: None,
             original_view: None,
             diff: Some(crate::diff_view::DiffView::parse(&source)),
             hex: None,

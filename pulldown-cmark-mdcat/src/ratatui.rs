@@ -65,7 +65,7 @@ impl SourceHighlighter {
         }
         let ansi =
             std::str::from_utf8(&output).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-        let (mut text, _, _, _) = ansi_to_linked_text_with_tables(ansi, None);
+        let (mut text, _, _, _) = ansi_to_linked_text_with_tables(ansi, None, None);
         // TextBuilder also emits the empty row after a final newline.
         text.lines.truncate(count);
         Ok(text.lines)
@@ -960,6 +960,27 @@ pub fn push_linked_text_with_source_rows<'e>(
     table_columns: u16,
     code_rows: Option<&mut Vec<usize>>,
 ) -> Result<(Text<'static>, Vec<LinkRegion>, TableBounds, TableRows)> {
+    push_linked_text_with_block_rows(
+        settings,
+        environment,
+        resource_handler,
+        events,
+        table_columns,
+        code_rows,
+        None,
+    )
+}
+
+/// Also record the first displayed row of each paragraph, heading, list item and HTML block.
+pub fn push_linked_text_with_block_rows<'e>(
+    settings: &Settings,
+    environment: &Environment,
+    resource_handler: &dyn ResourceUrlHandler,
+    events: impl Iterator<Item = Event<'e>>,
+    table_columns: u16,
+    code_rows: Option<&mut Vec<usize>>,
+    prose_rows: Option<&mut Vec<usize>>,
+) -> Result<(Text<'static>, Vec<LinkRegion>, TableBounds, TableRows)> {
     let tty_settings = Settings {
         terminal_capabilities: TerminalProgram::Ansi.capabilities(),
         terminal_size: settings.terminal_size,
@@ -968,29 +989,32 @@ pub fn push_linked_text_with_source_rows<'e>(
         syntax_theme: settings.syntax_theme.clone(),
     };
     let mut output = Vec::new();
-    crate::push_tty_with_code_markers(
+    crate::push_tty_with_block_markers(
         &tty_settings,
         environment,
         resource_handler,
         &mut output,
         events,
         table_columns,
-        code_rows.is_some(),
+        code_rows.is_some() || prose_rows.is_some(),
     )?;
     let output =
         String::from_utf8(output).map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
-    Ok(ansi_to_linked_text_with_tables(&output, code_rows))
+    Ok(ansi_to_linked_text_with_tables(
+        &output, code_rows, prose_rows,
+    ))
 }
 
 #[cfg(test)]
 fn ansi_to_linked_text(input: &str) -> (Text<'static>, Vec<LinkRegion>) {
-    let (text, links, _, _) = ansi_to_linked_text_with_tables(input, None);
+    let (text, links, _, _) = ansi_to_linked_text_with_tables(input, None, None);
     (text, links)
 }
 
 fn ansi_to_linked_text_with_tables(
     input: &str,
     mut code_rows: Option<&mut Vec<usize>>,
+    mut prose_rows: Option<&mut Vec<usize>>,
 ) -> (Text<'static>, Vec<LinkRegion>, TableBounds, TableRows) {
     let mut tables = Vec::new();
     let mut table_rows: TableRows = Vec::new();
@@ -1022,6 +1046,11 @@ fn ansi_to_linked_text_with_tables(
             '\x1b' => {
                 builder.flush_span(style);
                 if let Some(osc) = parse_escape(&mut chars, &mut style) {
+                    if osc == crate::PROSE_MARKER {
+                        if let Some(rows) = prose_rows.as_deref_mut() {
+                            rows.push(builder.lines.len());
+                        }
+                    }
                     if osc == crate::CODE_BLOCK_MARKER {
                         if let Some(rows) = code_rows.as_deref_mut() {
                             rows.push(builder.lines.len());
@@ -1597,6 +1626,7 @@ mod tests {
     fn table_metadata_tracks_unicode_columns_without_changing_text() {
         let (text, links, bounds, _) = ansi_to_linked_text_with_tables(
             "  \x1b]777;mdcat-table;4,5\x1b\\ 界   hello \n\x1b]777;mdcat-table;\x1b\\after\n",
+            None,
             None,
         );
         assert_eq!(text.lines[0].to_string(), "   界   hello ");

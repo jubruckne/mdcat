@@ -13,7 +13,9 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use pulldown_cmark::{CodeBlockKind, Event as MarkdownEvent, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    CodeBlockKind, Event as MarkdownEvent, HeadingLevel, LinkType, Parser, Tag, TagEnd,
+};
 use pulldown_cmark_mdcat::ratatui::{RenderOptions as TuiRenderOptions, Renderer};
 use pulldown_cmark_mdcat::resources::ResourceUrlHandler;
 use pulldown_cmark_mdcat::{markdown_options, substitute_emoji, Settings};
@@ -329,6 +331,7 @@ pub fn run(
         let mut file_changes_worker = crate::file_changes::Worker::default();
         let mut next_file_check = std::time::Instant::now();
         let mut highlighted_changes = None;
+        let mut change_nav = ChangeNavigation::default();
         let mut rendered_source_rows = Vec::new();
         let mut displayed_row_order = Vec::new();
         let mut table_bounds = Vec::new();
@@ -579,6 +582,7 @@ pub fn run(
                 highlights = crate::source_highlight::Highlights::new(no_colour);
                 document.fit_disassembly(size.width, width.min(table_width));
                 highlighted_changes = None;
+                change_nav = ChangeNavigation::default();
                 let identity = (&document.path, &document.input);
                 if table_sort_document
                     .as_ref()
@@ -600,7 +604,14 @@ pub fn run(
                     theme: settings.theme.clone(),
                     syntax_theme: settings.syntax_theme.clone(),
                 };
-                if let Some(hex) = document.hex.as_mut() {
+                if let Some(saved) = document.suspended_source.take() {
+                    table_bounds.clear();
+                    table_rows.clear();
+                    rendered_source_rows.clear();
+                    text = saved.text;
+                    links = saved.links;
+                    highlights = saved.highlights;
+                } else if let Some(hex) = document.hex.as_mut() {
                     table_bounds.clear();
                     table_rows.clear();
                     links.clear();
@@ -809,6 +820,13 @@ pub fn run(
             let max_scroll = base_max_scroll
                 .saturating_add(extra_scroll)
                 .min(content_height.saturating_sub(1));
+            if change_nav.animation.is_some() {
+                change_nav.advance(&mut scroll, std::time::Instant::now());
+                if let (Some(json), Some((row, _))) = (document.json.as_mut(), change_nav.selected)
+                {
+                    json.select_row(row.clamp(scroll, scroll + height.saturating_sub(1)));
+                }
+            }
             if search
                 .pending_until
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
@@ -940,6 +958,13 @@ pub fn run(
                                 .map(|(index, &source)| (source..source + 1, index..index + 1)),
                         );
                     }
+                    change_nav = ChangeNavigation::new(
+                        &rows,
+                        &document,
+                        &rendered_source_rows,
+                        &displayed_row_order,
+                        content_height,
+                    );
                     highlighted_changes = Some(rows);
                 }
             }
@@ -950,7 +975,13 @@ pub fn run(
                     }
                 }
             }
-            let hover_allowed = !query.open
+            if change_nav.animation.is_none()
+                && change_nav.selected.is_some_and(|(_, at)| at != scroll)
+            {
+                change_nav.selected = None;
+            }
+            let hover_allowed = change_nav.animation.is_none()
+                && !query.open
                 && !response.visible
                 && !selection.dragging
                 && !dragging_scrollbar
@@ -1044,6 +1075,7 @@ pub fn run(
             // covers all byte rows and excludes the fixed column header.
             let (bar_position, bar_max, bar_height) = document.hex.as_ref()
                 .map_or((scroll, max_scroll, height), |hex| hex.scrollbar());
+            let mut change_arrows = false;
             terminal.draw(|frame| {
                 // Each fixed child covers its parent's body, leaving its title bar visible.
                 for (index, (parent, position, _)) in history.iter().skip(first_parent).enumerate() {
@@ -1095,11 +1127,16 @@ pub fn run(
                 let title = &titles[history.len()];
                 let mut block = document_block_with_position(title, &position_indicator, no_colour, true);
                 if show_working_tree_status {
+                    let available = usize::from(area.width)
+                        .saturating_sub(Line::raw(title.as_str()).width() + 5);
+                    let navigation = !change_nav.targets.is_empty();
                     if let Some(summary) = document.file_changes.as_ref()
                         .and_then(crate::file_changes::FileChanges::changes)
-                        .and_then(|changes| file_change_title(changes, !no_colour, settings.theme.is_dark))
-                        .filter(|summary| summary.width() + Line::raw(title.as_str()).width() + 4 < usize::from(area.width))
+                        .and_then(|changes| file_change_title(
+                            changes, !no_colour, settings.theme.is_dark, available, navigation,
+                        ))
                     {
+                        change_arrows = navigation;
                         block = block.title_top(summary);
                     }
                 }
@@ -1111,7 +1148,13 @@ pub fn run(
                     }
                 }
 
-                draw_source_line_highlight(frame, area, scroll, highlighted_row, no_colour, settings.theme.is_dark);
+                if let Some((row, _)) = change_nav.selected {
+                    draw_source_line_highlight(
+                        frame, table_body_area, table_body_scroll, Some(row), no_colour, settings.theme.is_dark,
+                    );
+                } else {
+                    draw_source_line_highlight(frame, area, scroll, highlighted_row, no_colour, settings.theme.is_dark);
+                }
 
                 draw_scope_hint(frame, area, scroll, hovered_scope, no_colour);
                 if let Some(rows) = &highlighted_changes {
@@ -1419,7 +1462,17 @@ pub fn run(
             if !query.open && !response.visible && link_picker.is_none() {
                 poll_timeout = selection.poll_timeout(poll_timeout, std::time::Instant::now());
             }
-            if let Some(deadline) = grep_deadline.into_iter().chain(search.pending_until).min() {
+            if let Some(deadline) = grep_deadline
+                .into_iter()
+                .chain(search.pending_until)
+                .chain(
+                    change_nav
+                        .animation
+                        .as_ref()
+                        .map(|animation| animation.next_frame),
+                )
+                .min()
+            {
                 poll_timeout =
                     poll_timeout.min(deadline.saturating_duration_since(std::time::Instant::now()));
             }
@@ -1434,6 +1487,7 @@ pub fn run(
                 // An unchanged directory poll needs no new frame. Stay asleep here
                 // until input, a changed snapshot, or an active UI timer needs one.
                 if refresh_ms != 100
+                    || change_nav.animation.is_some()
                     || query.open
                     || response.visible
                     || link_picker.is_some()
@@ -1483,6 +1537,7 @@ pub fn run(
             let mut go_back = false;
             let mut find_action = None;
             let mut find_target = None;
+            let mut change_jump = None;
             let mut find_query = None;
             let mut clicked_nearby_result = false;
             let event = match pending_event.take() {
@@ -1524,6 +1579,13 @@ pub fn run(
                 false
             };
             let is_mouse = matches!(event, Event::Mouse(_));
+            let interrupts_jump = match &event {
+                Event::Key(key) => key.kind != KeyEventKind::Release,
+                Event::Mouse(mouse) => {
+                    !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_))
+                }
+                _ => true,
+            };
             match event {
                 Event::Paste(value) if grep_input.is_some() => {
                     if grep_input.as_mut().unwrap().paste(&value) {
@@ -2226,6 +2288,14 @@ pub fn run(
                 }
                 Event::Key(key)
                     if key.kind != KeyEventKind::Release
+                        && key.modifiers == KeyModifiers::ALT
+                        && matches!(key.code, KeyCode::Up | KeyCode::Down)
+                        && show_working_tree_status =>
+                {
+                    change_jump = Some(key.code == KeyCode::Down);
+                }
+                Event::Key(key)
+                    if key.kind != KeyEventKind::Release
                         && !key
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -2560,6 +2630,11 @@ pub fn run(
                 }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left)
+                        if change_arrows && mouse.row == area.y =>
+                    {
+                        change_jump = change_arrow_at(area, mouse.column);
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
                         if pinned_mouse_row(mouse.row).is_some()
                             && mouse.column >= area.x + 2
                             && mouse.column < area.right().saturating_sub(2) =>
@@ -2836,6 +2911,19 @@ pub fn run(
                     }
                 }
             }
+            if let Some(forward) = change_jump {
+                if let Some(row) = change_nav.jump(forward, scroll, height, max_scroll) {
+                    selection = crate::text_selection::Selection::default();
+                    highlighted_source_line = None;
+                    highlighted_row = None;
+                    status.clear();
+                    if let Some(json) = document.json.as_mut() {
+                        json.select_row(row);
+                    }
+                }
+            } else if interrupts_jump && change_nav.animation.take().is_some() {
+                change_nav.selected = None;
+            }
             if let Some(line) = find_target {
                 scroll = source_line_scroll(line, height).min(max_scroll);
                 if let Some(json) = document.json.as_mut() {
@@ -2904,6 +2992,7 @@ pub fn run(
                             grep_deadline = None;
                             highlighted_source_line = None;
                             highlighted_row = None;
+                            document.suspended_source = highlights.suspend(&mut text, &mut links);
                             let mut previous = std::mem::replace(&mut document, next);
                             document.original_view =
                                 Some(previous.original_view.take().unwrap_or_else(|| {
@@ -3025,6 +3114,7 @@ pub fn run(
                         if let Some(view) = document.directory_view.as_mut() {
                             view.set_marker_focus(false);
                         }
+                        document.suspended_source = highlights.suspend(&mut text, &mut links);
                         let previous = std::mem::replace(&mut document, next);
                         let previous_selection = selected.take();
                         history.push((previous, scroll, previous_selection));
@@ -5195,10 +5285,161 @@ fn change_marker_styles(dark: bool) -> [Style; 3] {
     ]
 }
 
+struct ChangeScroll {
+    next_frame: std::time::Instant,
+    positions: std::vec::IntoIter<usize>,
+}
+
+impl ChangeScroll {
+    const FRAME: std::time::Duration = std::time::Duration::from_nanos(16_666_667);
+
+    fn new(from: usize, to: usize) -> Option<Self> {
+        let distance = from.abs_diff(to);
+        // Move 1, 1, 2 lines at either end. Cross the gap on the first
+        // deceleration frame, without adding a frame for the middle.
+        let mut positions = match distance {
+            0 => return None,
+            1..=6 => (1..=distance).collect(),
+            _ => vec![1, 2, 4, distance - 2, distance - 1, distance],
+        };
+        for offset in &mut positions {
+            *offset = if from < to {
+                from + *offset
+            } else {
+                from - *offset
+            };
+        }
+        Some(Self {
+            next_frame: std::time::Instant::now() + Self::FRAME,
+            positions: positions.into_iter(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct ChangeNavigation {
+    targets: Vec<usize>,
+    animation: Option<ChangeScroll>,
+    // Remember the actual target even when several jumps clamp to the same viewport.
+    selected: Option<(usize, usize)>,
+}
+
+impl ChangeNavigation {
+    fn new(
+        markers: &crate::file_changes::MarkerRanges,
+        document: &crate::navigation::Document,
+        source_rows: &crate::file_changes::SourceRows,
+        displayed_order: &[usize],
+        content_height: usize,
+    ) -> Self {
+        let mut ranges: Vec<_> = markers.0.iter().flatten().collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut targets = Vec::new();
+        let mut end = 0;
+        for range in ranges {
+            // Different ages can shade adjacent lines of a single change.
+            if targets.is_empty() || range.start > end {
+                targets.push(range.start);
+            }
+            end = end.max(range.end);
+        }
+        let changes = document
+            .file_changes
+            .as_ref()
+            .and_then(|file| file.changes());
+        if let Some(changes) = changes.filter(|changes| !changes.deletions.is_empty()) {
+            // Deletions have no marker. Land on the following surviving line, or EOF.
+            let formatted = document
+                .is_formatted()
+                .then(|| formatted_line_positions(&document.source, &document.input));
+            let bytes = document
+                .json
+                .as_ref()
+                .map(|_| crate::file_changes::line_starts(&document.source));
+            let mut mapped: Vec<_> = source_rows.iter().collect();
+            mapped.sort_unstable_by_key(|(source, _)| source.start);
+            let mut display_row = vec![0; displayed_order.len()];
+            for (row, &original) in displayed_order.iter().enumerate() {
+                display_row[original] = row;
+            }
+            for &line in &changes.deletions {
+                let row = if let Some(lines) = &formatted {
+                    lines.get(line).copied().unwrap_or(content_height)
+                } else if document.language.is_none() {
+                    let offset = bytes.as_ref().map_or(line, |starts| {
+                        starts.get(line).copied().unwrap_or(document.source.len())
+                    });
+                    let index = mapped.partition_point(|(source, _)| source.end <= offset);
+                    mapped
+                        .get(index)
+                        .map_or(content_height, |(_, rows)| rows.start)
+                } else {
+                    line
+                };
+                let row = display_row.get(row).copied().unwrap_or(row);
+                targets.push(row.min(content_height.saturating_sub(1)));
+            }
+            targets.sort_unstable();
+            targets.dedup();
+        }
+        targets.retain(|&row| row < content_height);
+        Self {
+            targets,
+            ..Self::default()
+        }
+    }
+
+    fn jump(&mut self, forward: bool, scroll: usize, height: usize, max: usize) -> Option<usize> {
+        let from = self.selected.map_or(scroll, |(row, _)| row);
+        let row = if forward {
+            let next = self.targets.partition_point(|&row| row <= from);
+            self.targets.get(next)
+        } else {
+            let prev = self.targets.partition_point(|&row| row < from);
+            self.targets[..prev].last()
+        }?;
+        let destination = source_line_scroll(*row, height).min(max);
+        self.animation = ChangeScroll::new(scroll, destination);
+        self.selected = Some((*row, destination));
+        Some(*row)
+    }
+
+    fn advance(&mut self, scroll: &mut usize, now: std::time::Instant) {
+        let Some(animation) = &mut self.animation else {
+            return;
+        };
+        // Deadlines stay on the original timeline even if a draw misses a frame.
+        while now >= animation.next_frame {
+            *scroll = animation.positions.next().unwrap();
+            if animation.positions.len() == 0 {
+                self.animation = None;
+                return;
+            }
+            animation.next_frame += ChangeScroll::FRAME;
+        }
+    }
+}
+
+const CHANGE_ARROWS: &str = "  ─";
+
+fn change_arrow_at(area: ratatui::layout::Rect, column: u16) -> Option<bool> {
+    // The title ends one cell before the right border.
+    let first = area
+        .right()
+        .checked_sub(1 + Line::raw(CHANGE_ARROWS).width() as u16)?;
+    match column.checked_sub(first)? {
+        0 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
 fn file_change_title(
     changes: &crate::file_changes::Changes,
     colour: bool,
     dark: bool,
+    available: usize,
+    navigation: bool,
 ) -> Option<Line<'static>> {
     use ratatui::text::Span;
 
@@ -5206,8 +5447,21 @@ fn file_change_title(
     if total == 0 {
         return None;
     }
-    let (added, removed) =
-        crate::diff_view::change_bar(changes.added, changes.removed, total.min(20));
+    let suffix = if navigation {
+        format!("] {CHANGE_ARROWS}")
+    } else {
+        "]─".into()
+    };
+    let prefix = format!("[{total} ");
+    let cells = available
+        .saturating_sub(prefix.len() + Line::raw(&suffix).width())
+        .min(20)
+        .min(total);
+    if cells < total.min(2) {
+        return (navigation && available >= Line::raw(CHANGE_ARROWS).width())
+            .then(|| Line::raw(CHANGE_ARROWS).right_aligned());
+    }
+    let (added, removed) = crate::diff_view::change_bar(changes.added, changes.removed, cells);
     let foreground = |style: Style| {
         if colour {
             Style {
@@ -5220,7 +5474,7 @@ fn file_change_title(
     };
     Some(
         Line::from(vec![
-            Span::raw(format!("[{total} ")),
+            Span::raw(prefix),
             Span::styled(
                 "+".repeat(added),
                 foreground(crate::diff_view::after_style(dark)),
@@ -5229,7 +5483,7 @@ fn file_change_title(
                 "-".repeat(removed),
                 foreground(crate::diff_view::before_style(dark)),
             ),
-            Span::raw("]─"),
+            Span::raw(suffix),
         ])
         .right_aligned(),
     )
@@ -5374,13 +5628,21 @@ fn render_document_with_selection_metadata(
     }
     if let Some(directory) = document.directory_view.as_ref() {
         return Ok((
-            directory.render(usize::from(table_width), settings.theme.is_dark),
+            directory.render_with_theme(
+                usize::from(table_width),
+                settings.theme.is_dark,
+                settings.syntax_theme.as_ref(),
+            ),
             Vec::new(),
         ));
     }
     if let Some(history) = document.file_history.as_ref() {
         return Ok((
-            history.render(usize::from(table_width), settings.theme.is_dark),
+            history.render_with_theme(
+                usize::from(table_width),
+                settings.theme.is_dark,
+                settings.syntax_theme.as_ref(),
+            ),
             Vec::new(),
         ));
     }
@@ -5396,9 +5658,10 @@ fn render_document_with_selection_metadata(
     if let Some(diff) = document.diff.as_ref() {
         return Ok(discover_file_links(
             document,
-            diff.render(
+            diff.render_with_theme(
                 usize::from(settings.terminal_size.columns),
                 settings.theme.is_dark,
+                settings.syntax_theme.as_ref(),
             ),
             Vec::new(),
         ));
@@ -5436,7 +5699,7 @@ fn render_document_with_selection_metadata(
                 table_width,
             )?;
         if let Some(output) = source_rows {
-            sources.rendered(&rows, &[], output);
+            sources.rendered(&rows, &[], &[], false, output);
         }
         *table_bounds = tables;
         *table_rows = rows;
@@ -5502,9 +5765,21 @@ fn render_document_with_selection_metadata(
         source_rows.is_some().then_some(&mut sources.table_lines),
     );
     let parsed = crate::table_diff::augment(parsed, document);
+    // The frame already shows the filename. Keep the original input for heading anchors.
+    let filename = document.path.file_name().and_then(|name| name.to_str());
+    let duplicate_title = document.title.is_none()
+        && matches!(
+            parsed.as_slice(),
+            [
+                MarkdownEvent::Start(Tag::Heading { level: HeadingLevel::H1, .. }),
+                MarkdownEvent::Text(title),
+                MarkdownEvent::End(TagEnd::Heading(HeadingLevel::H1)),
+                ..
+            ] if Some(title.as_ref()) == filename
+        );
     let events = toc
         .into_iter()
-        .chain(parsed)
+        .chain(parsed.into_iter().skip(if duplicate_title { 3 } else { 0 }))
         .flat_map(|event| {
             match &event {
                 MarkdownEvent::Start(Tag::Link { dest_url, .. }) => {
@@ -5554,28 +5829,32 @@ fn render_document_with_selection_metadata(
         })
         .map(|event| resolve_fragment(event, document));
     let mut code_rows = Vec::new();
+    let mut prose_rows = Vec::new();
     let code_markers = source_rows.is_some().then_some(&mut code_rows);
+    let prose_markers = source_rows.is_some().then_some(&mut prose_rows);
     let (mut text, mut links, mut tables, mut rows) = if options.emoji {
-        pulldown_cmark_mdcat::ratatui::push_linked_text_with_source_rows(
+        pulldown_cmark_mdcat::ratatui::push_linked_text_with_block_rows(
             settings,
             &document.environment,
             resources,
             substitute_emoji(events),
             table_width,
             code_markers,
+            prose_markers,
         )?
     } else {
-        pulldown_cmark_mdcat::ratatui::push_linked_text_with_source_rows(
+        pulldown_cmark_mdcat::ratatui::push_linked_text_with_block_rows(
             settings,
             &document.environment,
             resources,
             events,
             table_width,
             code_markers,
+            prose_markers,
         )?
     };
     if let Some(output) = source_rows {
-        sources.rendered(&rows, &code_rows, output);
+        sources.rendered(&rows, &code_rows, &prose_rows, duplicate_title, output);
     }
     if document.has_inline_gguf_metadata() {
         expand_tensor_row_links(&mut links, &rows, usize::from(table_width));
@@ -6624,6 +6903,133 @@ mod tests {
     }
 
     #[test]
+    fn change_arrows_match_title_cells_and_fit_narrow_windows() {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+        let mut changes = crate::file_changes::Changes::default();
+        assert!(file_change_title(&changes, false, false, 80, true).is_none());
+        changes.added = 850;
+        let mut terminal = Terminal::new(TestBackend::new(100, 8)).unwrap();
+        for width in [35, 18, 5] {
+            let area = Rect::new(3, 2, 70, 5);
+            let summary = file_change_title(&changes, true, true, width, true).unwrap();
+            assert!(summary.width() <= width);
+            if width == 35 {
+                assert_eq!(summary.to_string(), "[850 ++++++++++++++++++++]   ─");
+            }
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        document_block("doc", 1, 50, false, true).title_top(summary),
+                        area,
+                    );
+                })
+                .unwrap();
+            for x in area.x..area.right() {
+                let symbol = terminal.backend().buffer()[(x, area.y)].symbol();
+                let direction = match symbol {
+                    "" => Some(false),
+                    "" => Some(true),
+                    _ => None,
+                };
+                assert_eq!(change_arrow_at(area, x), direction);
+            }
+        }
+        assert!(file_change_title(&changes, false, false, 4, true).is_none());
+    }
+
+    #[test]
+    fn change_scroll_follows_the_frame_schedule_in_both_directions() {
+        for (start, end) in [(0usize, 8), (0, 1500), (1500, 0)] {
+            let steps = [1, 1, 2, start.abs_diff(end) - 6, 1, 1];
+            let mut nav = ChangeNavigation {
+                animation: ChangeScroll::new(start, end),
+                ..Default::default()
+            };
+            let mut now = nav.animation.as_ref().unwrap().next_frame;
+            let mut scroll = start;
+            nav.advance(&mut scroll, now - ChangeScroll::FRAME);
+            assert_eq!(scroll, start);
+            for step in steps {
+                let previous = scroll;
+                nav.advance(&mut scroll, now);
+                assert_eq!(scroll.abs_diff(previous), step);
+                nav.advance(&mut scroll, now + ChangeScroll::FRAME / 2);
+                assert_eq!(scroll.abs_diff(previous), step);
+                now += ChangeScroll::FRAME;
+            }
+            assert_eq!(scroll, end);
+            assert!(nav.animation.is_none());
+        }
+    }
+
+    #[test]
+    fn change_scroll_lands_exactly_and_can_retarget_mid_jump() {
+        assert!(ChangeScroll::new(1, 1).is_none());
+        for distance in (1..=512).chain([10_000, 1_000_000]) {
+            let mut previous = 0;
+            for row in ChangeScroll::new(0, distance).unwrap().positions {
+                assert!(previous < row && row <= distance);
+                previous = row;
+            }
+            assert_eq!(previous, distance);
+        }
+        let mut nav = ChangeNavigation {
+            targets: vec![4, 230, 456],
+            ..Default::default()
+        };
+        let mut scroll = 0;
+        assert_eq!(nav.jump(true, scroll, 12, 500), Some(4));
+        assert!(nav.animation.is_none());
+        assert_eq!(nav.jump(true, scroll, 12, 500), Some(230));
+        let start = nav.animation.as_ref().unwrap().next_frame;
+        nav.advance(&mut scroll, start + ChangeScroll::FRAME);
+        assert_eq!(scroll, 2);
+        assert_eq!(nav.jump(true, scroll, 12, 500), Some(456));
+        let next = nav.animation.as_ref().unwrap().next_frame;
+        nav.advance(&mut scroll, next);
+        assert_eq!(scroll, 3);
+        // A repeated jump beyond the last change leaves the current animation alone.
+        assert_eq!(nav.jump(true, scroll, 12, 500), None);
+        nav.advance(&mut scroll, next + std::time::Duration::from_secs(2));
+        assert_eq!(scroll, 452);
+        assert!(nav.animation.is_none());
+    }
+
+    #[test]
+    fn change_jumps_group_shades_and_stop_at_both_ends_even_when_scroll_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = crate::navigation::Document::from_source(
+            dir.path().join("test.txt"),
+            String::new(),
+            Default::default(),
+        )
+        .unwrap();
+        let markers =
+            crate::file_changes::MarkerRanges([vec![2..4], vec![19..20], vec![1..2, 17..18]]);
+        let mut nav = ChangeNavigation::new(&markers, &document, &Vec::new(), &[], 20);
+        assert_eq!(nav.targets, [1, 17, 19]);
+        let mut scroll = 0;
+        for (next, target, row, top) in [
+            (true, Some(1), 1, 0),
+            (false, None, 1, 0),
+            (true, Some(17), 17, 10),
+            (true, Some(19), 19, 10),
+            (true, None, 19, 10),
+            (false, Some(17), 17, 10),
+            (false, Some(1), 1, 0),
+            (false, None, 1, 0),
+        ] {
+            assert_eq!(nav.jump(next, scroll, 10, 10), target);
+            assert_eq!(nav.selected, Some((row, top)));
+            nav.advance(
+                &mut scroll,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            assert_eq!(scroll, top);
+        }
+    }
+
+    #[test]
     fn file_changes_mark_only_the_visible_left_margin() {
         use ratatui::{backend::TestBackend, layout::Rect, Terminal};
 
@@ -7279,6 +7685,50 @@ mod tests {
             document.input,
             "Crate   Version\nclap    4.6.10\nanyhow  1.0.105\n"
         );
+    }
+
+    #[test]
+    fn markdown_changes_map_to_prose_after_hidden_title_and_toc() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = mdcat::RenderOptions {
+            toc: true,
+            ..Default::default()
+        };
+        let document = crate::navigation::Document::from_source(
+            dir.path().join("notes.md"),
+            "# notes.md\n\nA paragraph\ncontinued here.\n\n## Second\n\n- Item one\n- Item two\n"
+                .into(),
+            options,
+        )
+        .unwrap();
+        let syntax = two_face::syntax::extra_newlines();
+        let settings = Settings {
+            terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
+            terminal_size: Default::default(),
+            syntax_set: &syntax,
+            theme: Default::default(),
+            syntax_theme: None,
+        };
+        let mut rows = Vec::new();
+        let (text, _) = render_document_with_selection_metadata(
+            &document,
+            &document.input,
+            &settings,
+            &pulldown_cmark_mdcat::resources::NoopResourceHandler,
+            options,
+            80,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &Default::default(),
+            Some(&mut rows),
+            None,
+        )
+        .unwrap();
+        for (line, label) in [(3, "A paragraph"), (5, "Second"), (8, "Item two")] {
+            let target = crate::file_changes::project(&[line..line + 1], rows.clone());
+            assert_eq!(target.len(), 1);
+            assert!(text.lines[target[0].start].to_string().contains(label));
+        }
     }
 
     #[test]
@@ -9361,6 +9811,44 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn viewer_skips_only_a_leading_filename_heading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AGENTS.md");
+        let syntax = two_face::syntax::extra_newlines();
+        let settings = Settings {
+            terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
+            terminal_size: Default::default(),
+            syntax_set: &syntax,
+            theme: Default::default(),
+            syntax_theme: None,
+        };
+        let render = |source: &str| {
+            let options = mdcat::RenderOptions::default();
+            let document =
+                crate::navigation::Document::from_source(path.clone(), source.into(), options)
+                    .unwrap();
+            let (text, _) = render_document(
+                &document,
+                &document.input,
+                &settings,
+                &pulldown_cmark_mdcat::resources::NoopResourceHandler,
+                options,
+            )
+            .unwrap();
+            text.to_string()
+        };
+        assert_eq!(render("# AGENTS.md\n\nBody"), render("Body"));
+        for source in [
+            "# AGENTS.md guide",
+            "## AGENTS.md",
+            "Body\n\n# AGENTS.md",
+            "# [AGENTS.md](other.md)",
+        ] {
+            assert!(render(source).contains("AGENTS.md"), "{source}");
+        }
     }
 
     #[test]

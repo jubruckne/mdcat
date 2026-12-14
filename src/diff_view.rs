@@ -3,7 +3,9 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
 };
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+
+use pulldown_cmark_mdcat::ratatui::{default_syntax_set, SourceHighlighter};
 
 #[derive(Clone)]
 struct Cell {
@@ -19,7 +21,11 @@ enum Row {
         changed: bool,
     },
 }
+// Exclusive byte ends in the original, unwrapped cell and their token styles.
+type Tokens = Vec<(usize, Style)>;
+
 struct File {
+    syntax: OnceCell<Vec<[Tokens; 2]>>,
     name: String,
     old_name: Option<String>,
     rows: Vec<Row>,
@@ -90,8 +96,12 @@ pub(crate) fn changed_hunk(line: &[u8]) -> Option<(usize, std::ops::Range<usize>
         .parse()
         .ok()?;
     let (start, count) = new.split_once(',').unwrap_or((new, "1"));
-    let start = start.parse::<usize>().ok()?.saturating_sub(1);
     let count = count.parse::<usize>().ok()?;
+    // Empty hunks name the line before the deletion, so the offset is already zero-based.
+    let start = start
+        .parse::<usize>()
+        .ok()?
+        .saturating_sub(usize::from(count > 0));
     Some((removed, start..start.checked_add(count)?))
 }
 
@@ -107,7 +117,7 @@ pub(crate) fn change_bar(added: usize, removed: usize, cells: usize) -> (usize, 
     (plus, cells - plus)
 }
 fn filename(line: &str) -> String {
-    let name = line.trim_matches('"');
+    let name = line.trim_end_matches('\t').trim_matches('"');
     name.strip_prefix("a/")
         .or_else(|| name.strip_prefix("b/"))
         .unwrap_or(name)
@@ -164,6 +174,79 @@ pub(crate) fn path_style(dark: bool) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+impl File {
+    fn highlight(&self, theme: Option<&syntect::highlighting::Theme>) -> Vec<[Tokens; 2]> {
+        let syntaxes = default_syntax_set();
+        let mut styles = vec![[Vec::new(), Vec::new()]; self.rows.len()];
+        let old = self.old_name.as_deref().unwrap_or(&self.name);
+        for (side, path) in [old, &self.name].into_iter().enumerate() {
+            let path = std::path::Path::new(path);
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let extension = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let extension = extension.to_ascii_lowercase();
+            let language = crate::navigation::source_language(&extension);
+            let Some(syntax) = syntaxes
+                .find_syntax_by_extension(name)
+                .or_else(|| syntaxes.find_syntax_by_token(language))
+            else {
+                continue;
+            };
+            // Missing context between hunks breaks parser state. Within each hunk
+            // parse complete lines independently for the old and new revisions.
+            let mut first = 0;
+            for hunk in self.rows.split(|row| matches!(row, Row::Hunk)) {
+                let mut source = String::new();
+                let mut indices = Vec::new();
+                for (offset, row) in hunk.iter().enumerate() {
+                    let Row::Pair { old, new, .. } = row else {
+                        continue;
+                    };
+                    if let Some(cell) = if side == 0 { old } else { new } {
+                        indices.push(first + offset);
+                        source.push_str(&cell.text);
+                        source.push('\n');
+                    }
+                }
+                first += hunk.len() + 1;
+                if source.is_empty() || source.contains('\x1b') {
+                    continue;
+                }
+                let Ok(lines) = SourceHighlighter::new(syntax).highlight_lines(
+                    source.split_inclusive('\n'),
+                    syntaxes,
+                    theme,
+                ) else {
+                    continue;
+                };
+                for ((index, line), original) in indices
+                    .into_iter()
+                    .zip(lines)
+                    .zip(source.split_terminator('\n'))
+                {
+                    let mut end = 0;
+                    for span in line.spans {
+                        // Use byte offsets only while the ANSI conversion preserves the source.
+                        let start = end;
+                        end += span.content.len();
+                        if original.get(start..end) != Some(span.content.as_ref()) {
+                            styles[index][side].clear();
+                            break;
+                        }
+                        styles[index][side].push((end, span.style));
+                    }
+                }
+            }
+        }
+        styles
+    }
+}
+
 impl DiffView {
     pub fn parse(source: &str) -> Self {
         let mut view = Self {
@@ -195,6 +278,7 @@ impl DiffView {
                     flush(&mut file.rows, &mut removed, &mut added);
                 }
                 view.files.push(File {
+                    syntax: OnceCell::new(),
                     name: name
                         .rsplit_once(" b/")
                         .map_or_else(|| name.to_owned(), |(_, new)| new.to_owned()),
@@ -427,7 +511,17 @@ impl DiffView {
         self.layout.borrow().selection.clone()
     }
 
+    #[cfg(test)]
     pub fn render(&self, width: usize, dark: bool) -> Text<'static> {
+        self.render_with_theme(width, dark, None)
+    }
+
+    pub fn render_with_theme(
+        &self,
+        width: usize,
+        dark: bool,
+        theme: Option<&syntect::highlighting::Theme>,
+    ) -> Text<'static> {
         let width = width.max(1);
         let mut lines = Vec::new();
         let mut layout = Layout::default();
@@ -558,7 +652,10 @@ impl DiffView {
                 .unwrap_or(0)
                 .to_string()
                 .len();
-            for row in &file.rows {
+            // The theme is fixed for the viewer session. Cache only expanded files,
+            // keeping syntax independent of the current pane width and scroll.
+            let syntax = file.syntax.get_or_init(|| file.highlight(theme));
+            for (row, [old_tokens, new_tokens]) in file.rows.iter().zip(syntax) {
                 match row {
                     Row::Hunk => {
                         push(Line::styled("─".repeat(width), muted), Some(index));
@@ -573,32 +670,33 @@ impl DiffView {
                         let right_width = width - left_width - 3;
                         let left = pane(
                             old.as_ref(),
+                            old_tokens,
                             left_width,
                             digits,
-                            *changed,
-                            false,
+                            if *changed { "-" } else { " " },
                             muted,
                             removed_style,
                         );
                         let right = pane(
                             new.as_ref(),
+                            new_tokens,
                             right_width,
                             digits,
-                            *changed,
-                            true,
+                            if *changed { "+" } else { " " },
                             muted,
                             added_style,
                         );
-                        for row in 0..left.len().max(right.len()) {
+                        let height = left.len().max(right.len());
+                        let mut left = left.into_iter();
+                        let mut right = right.into_iter();
+                        for _ in 0..height {
                             let mut spans = left
-                                .get(row)
-                                .cloned()
+                                .next()
                                 .unwrap_or_else(|| vec![Span::raw(" ".repeat(left_width))]);
                             spans.push(Span::styled(" │ ", muted));
                             spans.extend(
                                 right
-                                    .get(row)
-                                    .cloned()
+                                    .next()
                                     .unwrap_or_else(|| vec![Span::raw(" ".repeat(right_width))]),
                             );
                             let line_index = push(Line::from(spans), Some(index));
@@ -616,20 +714,22 @@ impl DiffView {
                     Row::Pair { old, new, changed } => {
                         let cells = if *changed {
                             vec![
-                                (old.as_ref(), "-", removed_style),
-                                (new.as_ref(), "+", added_style),
+                                (old.as_ref(), old_tokens, "-", removed_style),
+                                (new.as_ref(), new_tokens, "+", added_style),
                             ]
                         } else {
-                            vec![(old.as_ref(), " ", Style::default())]
+                            vec![(old.as_ref(), old_tokens, " ", Style::default())]
                         };
-                        for (cell, marker, style) in cells {
+                        for (cell, tokens, marker, style) in cells {
                             if let Some(cell) = cell {
                                 let prefix = format!("{marker}{} ", cell.number);
-                                for (part, text) in wrap(&format!("{prefix}{}", cell.text), width)
-                                    .into_iter()
-                                    .enumerate()
+                                let body = format!("{prefix}{}", cell.text);
+                                for (part, spans) in
+                                    styled_wrap(&body, width, prefix.len(), tokens, style)
+                                        .into_iter()
+                                        .enumerate()
                                 {
-                                    let row = push(Line::styled(text, style), Some(index));
+                                    let row = push(Line::from(spans), Some(index));
                                     let start = if part == 0 {
                                         prefix.len().min(width)
                                     } else {
@@ -668,12 +768,57 @@ fn pad(text: &str, width: usize) -> String {
         " ".repeat(width.saturating_sub(Line::raw(&text).width()))
     )
 }
+/// Wrap the original text so syntax boundaries never introduce extra word breaks.
+/// The narrow layout includes its line number in the wrapped string.
+fn styled_wrap(
+    text: &str,
+    width: usize,
+    prefix: usize,
+    tokens: &[(usize, Style)],
+    base: Style,
+) -> Vec<Vec<Span<'static>>> {
+    let mut cursor = 0;
+    wrap(text, width)
+        .into_iter()
+        .map(|part| {
+            if tokens.is_empty() {
+                return vec![Span::styled(part, base)];
+            }
+            // textwrap omits spaces at a wrap point.
+            let Some(skipped) = text[cursor..].find(&part) else {
+                return vec![Span::styled(part, base)];
+            };
+            let start = cursor + skipped;
+            cursor = start + part.len();
+            let mut spans = Vec::new();
+            let mut pos = start;
+            if pos < prefix {
+                pos = cursor.min(prefix);
+                spans.push(Span::styled(text[start..pos].to_owned(), base));
+            }
+            let first = tokens.partition_point(|(end, _)| prefix + end <= pos);
+            for &(end, style) in &tokens[first..] {
+                if pos >= cursor {
+                    break;
+                }
+                let end = cursor.min(prefix + end);
+                spans.push(Span::styled(text[pos..end].to_owned(), base.patch(style)));
+                pos = end;
+            }
+            if pos < cursor {
+                spans.push(Span::styled(text[pos..cursor].to_owned(), base));
+            }
+            spans
+        })
+        .collect()
+}
+
 fn pane(
     cell: Option<&Cell>,
+    tokens: &[(usize, Style)],
     width: usize,
     digits: usize,
-    changed: bool,
-    added: bool,
+    marker: &str,
     muted: Style,
     changed_style: Style,
 ) -> Vec<Vec<Span<'static>>> {
@@ -682,36 +827,27 @@ fn pane(
     };
     let gutter = (digits + 2).min(width.saturating_sub(1));
     let body_width = width.saturating_sub(gutter).max(1);
-    let style = if changed {
-        changed_style
-    } else {
+    let style = if marker == " " {
         Style::default()
+    } else {
+        changed_style
     };
-    wrap(&cell.text, body_width)
+    styled_wrap(&cell.text, body_width, 0, tokens, style)
         .into_iter()
         .enumerate()
-        .map(|(index, text)| {
+        .map(|(index, body)| {
             let number = if index == 0 {
-                format!(
-                    "{:>digits$}{} ",
-                    cell.number,
-                    if changed {
-                        if added {
-                            "+"
-                        } else {
-                            "-"
-                        }
-                    } else {
-                        " "
-                    }
-                )
+                format!("{:>digits$}{marker} ", cell.number)
             } else {
                 " ".repeat(gutter)
             };
-            vec![
-                Span::styled(pad(&number, gutter), muted),
-                Span::styled(pad(&text, body_width), style),
-            ]
+            let mut spans = vec![Span::styled(pad(&number, gutter), muted)];
+            let used: usize = body.iter().map(Span::width).sum();
+            spans.extend(body);
+            if used < body_width {
+                spans.push(Span::styled(" ".repeat(body_width - used), style));
+            }
+            spans
         })
         .collect()
 }
@@ -732,6 +868,59 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n")
     }
+    #[test]
+    fn header_diff_preserves_syntax_and_change_backgrounds_across_wraps() {
+        let patch = "diff --git a/test.h b/test.h\n--- a/test.h\n+++ b/test.h\n@@ -1,2 +1,2 @@\n const int context = 17;\n-return 41; // café\n+return 42; // café\n";
+        let themes = two_face::theme::extra();
+        let theme = themes.get(two_face::theme::EmbeddedThemeName::GruvboxDark);
+        let mut view = DiffView::parse(patch);
+        view.render_with_theme(100, true, Some(theme));
+        assert!(view.files[0].syntax.get().is_none());
+        view.fold_all(false);
+        let mut plain = DiffView::parse(patch);
+        plain.fold_all(false);
+        let rows = plain.files[0].rows.len();
+        plain.files[0]
+            .syntax
+            .set(vec![[Vec::new(), Vec::new()]; rows])
+            .unwrap();
+        for width in [100, 34, 16] {
+            let text = view.render_with_theme(width, true, Some(theme));
+            assert_eq!(contents(&text), contents(&plain.render(width, true)));
+            assert_eq!(
+                view.layout.borrow().selection,
+                plain.layout.borrow().selection
+            );
+            let style = |token: &str| {
+                text.lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.content.contains(token))
+                    .unwrap_or_else(|| panic!("missing {token} at {width}"))
+                    .style
+            };
+            assert_eq!(style("17").bg, None);
+            assert!(style("17").fg.is_some());
+            assert_ne!(style("return").fg, style("41").fg);
+            assert_eq!(style("17").fg, style("41").fg);
+            assert_eq!(style("41").fg, style("42").fg);
+            assert_eq!(style("41").bg, before_style(true).bg);
+            assert_eq!(style("42").bg, after_style(true).bg);
+        }
+    }
+
+    #[test]
+    fn multiline_syntax_is_independent_per_revision_and_hunk() {
+        let patch = "diff --git a/test.h b/test.h\n@@ -1,2 +1,2 @@\n-/*\n+int x;\n return 42;\n@@ -50 +50 @@\n return 42;\n";
+        let mut view = DiffView::parse(patch);
+        view.fold_all(false);
+        view.render(100, true);
+        let styles = view.files[0].syntax.get().unwrap();
+        assert_ne!(styles[2][0], styles[2][1]);
+        assert_eq!(styles[4][0], styles[2][1]);
+        assert_eq!(styles[4][0], styles[4][1]);
+    }
+
     #[test]
     fn pinned_header_follows_the_visible_file() {
         let view = DiffView::parse(PATCH);

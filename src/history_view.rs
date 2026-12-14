@@ -435,13 +435,23 @@ impl HistoryView {
     pub fn patch(&self) -> &str {
         &self.patch
     }
+    #[cfg(test)]
     pub fn render(&self, width: usize, dark: bool) -> Text<'static> {
+        self.render_with_theme(width, dark, None)
+    }
+
+    pub fn render_with_theme(
+        &self,
+        width: usize,
+        dark: bool,
+        theme: Option<&syntect::highlighting::Theme>,
+    ) -> Text<'static> {
         let left = Self::list_width(width);
         let split = left < width;
         self.wide.set(split);
         let right = width.saturating_sub(left + 3);
         let preview = if split {
-            self.preview.render(right, dark)
+            self.preview.render_with_theme(right, dark, theme)
         } else {
             Text::default()
         };

@@ -1115,7 +1115,7 @@ impl DirectoryView {
     }
     fn list_width(width: usize) -> usize {
         if width >= 90 {
-            (width / 3).clamp(28, 40)
+            (width / 3).min(40) - 2
         } else {
             width
         }
@@ -1424,14 +1424,24 @@ impl DirectoryView {
             ),
         ])
     }
+    #[cfg(test)]
     pub fn render(&self, width: usize, dark: bool) -> Text<'static> {
+        self.render_with_theme(width, dark, None)
+    }
+
+    pub fn render_with_theme(
+        &self,
+        width: usize,
+        dark: bool,
+        theme: Option<&syntect::highlighting::Theme>,
+    ) -> Text<'static> {
         let left = Self::list_width(width);
         let split = left < width;
         self.wide.set(split);
         let right = width.saturating_sub(left + 2);
         let preview = if split {
             match &self.preview {
-                Preview::Diff(diff) => diff.render(right, dark),
+                Preview::Diff(diff) => diff.render_with_theme(right, dark, theme),
                 Preview::Text(text) => {
                     let mut text = text.clone();
                     if self.selected_directory().is_some() {
@@ -1446,7 +1456,6 @@ impl DirectoryView {
         } else {
             Text::default()
         };
-        *self.selection_text.borrow_mut() = preview.clone();
         self.preview_max
             .set(preview.lines.len().saturating_sub(self.height));
         let start = self.list_start();
@@ -1498,6 +1507,7 @@ impl DirectoryView {
             }
             rows.push(line);
         }
+        *self.selection_text.borrow_mut() = preview;
         Text::from(rows)
     }
     pub fn draw_decorations(&self, frame: &mut ratatui::Frame<'_>, area: Rect, no_colour: bool) {
@@ -2086,14 +2096,14 @@ mod tests {
                 view.draw_decorations(frame, area, true);
             })
             .unwrap();
-        for x in [41, 122] {
+        for x in [39, 122] {
             let symbols = (1..9)
                 .map(|y| terminal.backend().buffer()[(x, y)].symbol())
                 .collect::<String>();
             assert!(symbols.contains('┃') && symbols.contains('│'), "{symbols}");
         }
         assert_eq!(
-            terminal.backend().buffer()[(42, 1)].symbol(),
+            terminal.backend().buffer()[(40, 1)].symbol(),
             "│",
             "divider must sit directly beside the list scrollbar"
         );
@@ -2123,7 +2133,7 @@ mod tests {
         view.mouse(mouse(MouseEventKind::Up(MouseButton::Left), 122, 0), area)
             .unwrap();
         assert!(view.dragging_scrollbar.is_none());
-        view.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 41, 8), area)
+        view.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 39, 8), area)
             .unwrap();
         assert_eq!(view.cursor, 0, "scrollbar must not change selection");
         assert_eq!(view.list_start(), view.entries.len() - view.height);

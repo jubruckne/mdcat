@@ -11,6 +11,8 @@ Inside a Git repository, `mdcat --browse 191f7f1` opens a commit's message and d
 short and full commit hashes work. Existing file and directory paths take precedence.
 Scroll with the arrow keys or j/k, use Page Up/Down and Home/End to navigate,
 and press q to close the current document. Mouse-wheel scrolling and terminal resizing are supported.
+Click the up and down arrows beside the Git change count or press Option+Up and Option+Down
+(Alt+Up and Alt+Down) to jump to the previous or next change. Navigation stops at the first and last changes.
 Hover over a numeric column header in a Markdown table or an aligned, rule-bordered text table to compare its rows in a bar chart aligned with the table. Visible row headers match their bars' colors. Text tables need to preserve their spacing, for example in a fenced code block. The first number in each cell is charted, including its sign; the full cell text is shown alongside the bar when space permits.
 Hover over a row's first cell to chart its numeric values by column; the column headers match the colors of their bars. Hover over the table's top-left header cell to see a small chart for each numeric column, with a separate scale per chart; visible row headers match the colors of their bars. With colors disabled, matching identifiers appear next to headers and chart values. A row or column needs at least two numeric values to be charted; nonnumeric cells are shown as missing (∅), rather than zero.
 Click a table column header to sort its rows; click it again to reverse the order. Columns containing only numbers (optionally followed by units) sort numerically; other columns sort alphabetically. Sorting affects the current view, not the file.
@@ -126,7 +128,9 @@ Git commit hashes (7 or more hex characters) become clickable when they resolve
 unambiguously to a commit in the document's repository. Clicking one opens
 a side-by-side diff in a nested window. Its title shows the short commit hash,
 author name, and local date/time, including the year only when it differs from the current year.
-A blank line precedes the commit message. Old/new line numbers and red/green changes make replacements easy to compare. Click a file header
+A blank line precedes the commit message. Both panes show line numbers and use
+the selected syntax theme for recognized files. Red and green backgrounds mark
+removed and added lines. Click a file header
 to expand or collapse it; files start collapsed, with dividers between sections.
 Each file header shows its change count and a green/red additions/deletions bar.
 `n`/`p` selects files, Enter/Space toggles the selected file, and

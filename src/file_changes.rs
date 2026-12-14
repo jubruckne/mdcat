@@ -166,6 +166,7 @@ impl LineAges {
 pub(crate) struct MarkdownSources {
     pub(crate) table_lines: Vec<Option<usize>>,
     code_lines: Vec<Vec<Option<usize>>>,
+    prose_lines: Vec<Range<usize>>,
 }
 
 impl MarkdownSources {
@@ -204,6 +205,18 @@ impl MarkdownSources {
         let mut on_new_line = true;
         let events = Parser::new_ext(input, options).into_offset_iter().map(|(event, offset)| {
             match &event {
+                Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::Item | Tag::HtmlBlock) => {
+                    let first = input_row(offset.start);
+                    // Nested list items and loose paragraphs get their own markers.
+                    let last = if matches!(event, Event::Start(Tag::Item)) {
+                        first
+                    } else {
+                        input_row(offset.end.saturating_sub(1))
+                    };
+                    if let Some(start) = source_line(first) {
+                        sources.prose_lines.push(start..start + (last - first) + 1);
+                    }
+                }
                 Event::Start(Tag::TableHead | Tag::TableRow) => {
                     sources.table_lines.push(source_line(input_row(offset.start)));
                 }
@@ -233,8 +246,18 @@ impl MarkdownSources {
         &self,
         table_rows: &[(usize, usize)],
         code_rows: &[usize],
+        prose_rows: &[usize],
+        skipped_title: bool,
         output: &mut SourceRows,
     ) {
+        // Match from the end so a generated table of contents has no source positions.
+        let prose = self.prose_lines.iter().skip(usize::from(skipped_title));
+        output.extend(
+            prose
+                .rev()
+                .zip(prose_rows.iter().rev())
+                .map(|(lines, &row)| (lines.clone(), row..row + 1)),
+        );
         if self.table_lines.len() == table_rows.len() {
             output.extend(self.table_lines.iter().zip(table_rows).filter_map(
                 |(&line, &(first, last))| {
@@ -309,6 +332,7 @@ impl FileChanges {
 #[derive(Default)]
 pub(crate) struct Changes {
     lines: Vec<Range<usize>>,
+    pub(crate) deletions: Vec<usize>,
     bytes: Vec<Range<usize>>,
     pub(crate) added: usize,
     pub(crate) removed: usize,
@@ -609,6 +633,7 @@ fn patch_changes(patch: &[u8], source: Option<&str>) -> Changes {
         changes.removed += removed;
         changes.added += new.len();
         if new.is_empty() {
+            changes.deletions.push(new.start);
             continue;
         }
         changes.lines.push(new.clone());
@@ -831,6 +856,7 @@ mod tests {
         let tracked = changes(&path);
         assert!(tracked.in_head);
         assert_eq!(tracked.lines, [1..2, 4..5]);
+        assert_eq!(tracked.deletions, [3]);
 
         let added = root.join("new [file].txt");
         fs::write(&added, "one\ntwo").unwrap();
