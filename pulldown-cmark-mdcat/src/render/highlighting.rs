@@ -24,6 +24,11 @@ pub struct SourceHighlighter {
 }
 
 impl SourceHighlighter {
+    /// Number of active syntax scopes after the last complete line.
+    pub fn scope_depth(&self) -> usize {
+        self.styles.path.len()
+    }
+
     /// Start at the beginning of a source file.
     pub fn new(syntax: &SyntaxReference) -> Self {
         Self {

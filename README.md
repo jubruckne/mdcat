@@ -202,6 +202,9 @@ Source files use syntax highlighting (C++ rules for Metal); plain text retains i
 For long source files, the viewer highlights the first 256 lines before opening and
 continues in 256-line batches in the background. You can scroll and search the whole
 file immediately. Lines farther down may briefly appear as plain text.
+On reload, the viewer resumes from a saved syntax state before the first edit.
+It reuses the remaining lines once both the text and syntax state match again.
+Checkpoints are 128–160 lines apart and favor shallow scopes and block boundaries.
 Web links are not launched.
 Use an ordinary click, without Command, so Ghostty passes it to mdcat.
 The normal less pager keeps its existing behavior.

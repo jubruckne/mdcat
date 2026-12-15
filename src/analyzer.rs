@@ -343,6 +343,7 @@ pub fn run(
         let mut table_sort_document = None;
         let mut rendered_width = None;
         let mut highlights = crate::source_highlight::Highlights::new(no_colour);
+        let mut source_reload = None;
         let mut scroll = 0usize;
         let mut dragging_scrollbar = false;
         let mut pinned_table_click = None;
@@ -415,6 +416,9 @@ pub fn run(
                 next_file_check = now + std::time::Duration::from_secs(2);
                 match document.reload_changed_file(options) {
                     Ok(Some(reloaded)) => {
+                        if rendered_width.is_some() && document.language == reloaded.language {
+                            source_reload = highlights.take_reload(&mut document.input, &mut text);
+                        }
                         document = reloaded;
                         rendered_width = None;
                         selected = None;
@@ -580,6 +584,7 @@ pub fn run(
                     && !highlights.has_highlighted_rows())
             {
                 highlights = crate::source_highlight::Highlights::new(no_colour);
+                let reload = source_reload.take();
                 document.fit_disassembly(size.width, width.min(table_width));
                 highlighted_changes = None;
                 change_nav = ChangeNavigation::default();
@@ -631,7 +636,9 @@ pub fn run(
                             .shows_working_tree_status()
                             .then_some(&mut rendered_source_rows),
                         // Background batches address rows in source order.
-                        text_table_sorts.is_empty().then_some(&mut highlights),
+                        text_table_sorts
+                            .is_empty()
+                            .then_some((&mut highlights, reload)),
                     )?;
                 }
                 markdown_table_bounds = table_bounds
@@ -2270,6 +2277,9 @@ pub fn run(
                                     (reloaded.json.as_mut(), was_json_cursor)
                                 {
                                     json.select_row(cursor);
+                                }
+                                if rendered_width.is_some() && document.language == reloaded.language {
+                                    source_reload = highlights.take_reload(&mut document.input, &mut text);
                                 }
                                 document = reloaded;
                                 rendered_width = None;
@@ -5610,7 +5620,10 @@ fn render_document_with_selection_metadata(
     table_rows: &mut pulldown_cmark_mdcat::ratatui::TableRows,
     table_sorts: &std::collections::HashMap<usize, crate::table_chart::Sort>,
     mut source_rows: Option<&mut crate::file_changes::SourceRows>,
-    highlights: Option<&mut crate::source_highlight::Highlights>,
+    highlights: Option<(
+        &mut crate::source_highlight::Highlights,
+        Option<crate::source_highlight::Reload>,
+    )>,
 ) -> Result<(
     Text<'static>,
     Vec<pulldown_cmark_mdcat::ratatui::LinkRegion>,
@@ -5706,8 +5719,10 @@ fn render_document_with_selection_metadata(
         return Ok((text, links));
     }
     if let Some(language) = &document.language {
-        if let Some(highlights) = highlights {
-            if let Some(text) = highlights.start(input, language, settings.syntax_theme.as_ref())? {
+        if let Some((highlights, reload)) = highlights {
+            if let Some(text) =
+                highlights.start(input, language, settings.syntax_theme.as_ref(), reload)?
+            {
                 return Ok(discover_file_links(document, text, Vec::new()));
             }
         }
@@ -8836,7 +8851,7 @@ mod tests {
                 &mut Vec::new(),
                 &std::collections::HashMap::new(),
                 None,
-                Some(&mut job),
+                Some((&mut job, None)),
             )
             .unwrap();
             assert!(job.pending());

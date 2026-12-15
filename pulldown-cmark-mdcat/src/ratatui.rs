@@ -56,12 +56,27 @@ impl SourceHighlighter {
         syntax_set: &SyntaxSet,
         theme: Option<&syntect::highlighting::Theme>,
     ) -> Result<Vec<Line<'static>>> {
+        self.highlight_lines_while(lines, syntax_set, theme, |_, _| true)
+    }
+
+    /// Visit the parser and style state after each line. Returning false ends
+    /// the batch after that line, without consuming the next one.
+    pub fn highlight_lines_while<'a>(
+        &mut self,
+        lines: impl Iterator<Item = &'a str>,
+        syntax_set: &SyntaxSet,
+        theme: Option<&syntect::highlighting::Theme>,
+        mut keep_going: impl FnMut(&Self, &'a str) -> bool,
+    ) -> Result<Vec<Line<'static>>> {
         let configured = theme.map(crate::render::highlighting::highlighter_for);
         let mut output = Vec::new();
         let mut count = 0;
         for line in lines {
             self.write_line(&mut output, line, syntax_set, configured.as_ref())?;
             count += 1;
+            if !keep_going(self, line) {
+                break;
+            }
         }
         let ansi =
             std::str::from_utf8(&output).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
