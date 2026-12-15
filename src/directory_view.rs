@@ -19,7 +19,7 @@ use std::{
 
 use crate::git_directory::{self, git};
 
-const DIFF_PREVIEW_FILE_LIMIT: u64 = 512 * 1024;
+const DIFF_PREVIEW_FILE_LIMIT: u64 = 768 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Change {
@@ -881,7 +881,8 @@ impl DirectoryView {
         self.omitted_files = omitted_files;
         let notice = (omitted_files > 0).then(|| {
             let noun = if omitted_files == 1 { "file" } else { "files" };
-            format!("Omitted {omitted_files} {noun} ≥512 KiB. Press d for full diff.")
+            let limit_kib = DIFF_PREVIEW_FILE_LIMIT / 1024;
+            format!("Omitted {omitted_files} {noun} ≥{limit_kib} KiB. Press d for full diff.")
         });
         if !patch.is_empty() {
             self.patch = patch.into();
@@ -2469,7 +2470,7 @@ mod tests {
         assert!(view
             .render(150, true)
             .to_string()
-            .contains("Omitted 2 files"));
+            .contains("Omitted 2 files ≥768 KiB"));
 
         let full = document.open_directory_diff().unwrap();
         assert!(full.source.contains("deleted [large].txt"));
@@ -2481,7 +2482,7 @@ mod tests {
         assert!(view
             .render(150, true)
             .to_string()
-            .contains("Omitted 1 file"));
+            .contains("Omitted 1 file ≥768 KiB"));
         assert!(matches!(
             view.key(KeyCode::Char('d')).unwrap(),
             Action::Preview
