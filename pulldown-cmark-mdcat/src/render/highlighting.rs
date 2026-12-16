@@ -21,6 +21,7 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 pub struct SourceHighlighter {
     parser: ParseState,
     styles: HighlightState,
+    cpp: bool,
 }
 
 impl SourceHighlighter {
@@ -34,6 +35,7 @@ impl SourceHighlighter {
         Self {
             parser: ParseState::new(syntax),
             styles: HighlightState::new(highlighter(), ScopeStack::new()),
+            cpp: syntax.name == "C++",
         }
     }
 
@@ -44,9 +46,10 @@ impl SourceHighlighter {
         syntax_set: &SyntaxSet,
         configured: Option<&Highlighter<'_>>,
     ) -> Result<()> {
+        let adjusted = if self.cpp { cpp_constraint(line) } else { None };
         let ops = self
             .parser
-            .parse_line(line, syntax_set)
+            .parse_line(adjusted.as_deref().unwrap_or(line), syntax_set)
             .map_err(std::io::Error::other)?;
         let colors = configured.unwrap_or_else(|| highlighter());
         let regions = HighlightIterator::new(&mut self.styles, &ops, line, colors);
@@ -56,6 +59,22 @@ impl SourceHighlighter {
             write_as_ansi(writer, regions)
         }
     }
+}
+
+// The bundled C++ grammar reads `requires Concept<T>` as a function
+// declaration and waits for '(' across subsequent lines. Give the parser
+// a known, equally wide operator so all byte offsets still fit the original.
+fn cpp_constraint(line: &str) -> Option<String> {
+    let (before, after) = line.split_once("requires")?;
+    let prefix = before.trim_end();
+    if !prefix.is_empty() && !prefix.ends_with('>') {
+        return None;
+    }
+    let constraint = after.trim_start();
+    if constraint == after || !constraint.starts_with(|c: char| c == '_' || c.is_alphabetic()) {
+        return None;
+    }
+    Some(format!("{before}noexcept{after}"))
 }
 
 static SOLARIZED_DARK_DUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/theme.dump"));

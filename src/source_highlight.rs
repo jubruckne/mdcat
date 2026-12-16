@@ -380,6 +380,33 @@ mod tests {
     }
 
     #[test]
+    fn cpp_concept_constraint_preserves_class_highlighting() {
+        let syntaxes = default_syntax_set();
+        let syntax = syntaxes.find_syntax_by_extension("cpp").unwrap();
+        let themes = two_face::theme::extra();
+        let theme = themes.get(two_face::theme::EmbeddedThemeName::GruvboxDark);
+        let render = |constraint: &str| {
+            let source = format!(
+                "template <class... Params>{constraint}\nclass tensor {{\n    // A leaf\n    static constexpr auto rank = 1;\n}};\n"
+            );
+            let lines = SourceHighlighter::new(syntax)
+                .highlight_lines(source.split_inclusive('\n'), syntaxes, Some(theme))
+                .unwrap();
+            assert!(lines.iter().map(Line::to_string).eq(source.lines()));
+            lines
+        };
+        let reference = render("\n    requires(tensor_parameters<Params...>)");
+        for separator in [" ", "\n    "] {
+            let lines = render(&format!("{separator}requires tensor_parameters<Params...>"));
+            assert_eq!(lines[lines.len() - 4..], reference[2..]);
+            assert!(lines[lines.len() - 5]
+                .spans
+                .iter()
+                .any(|span| span.content.trim() == "requires" && span.style.fg.is_some()));
+        }
+    }
+
+    #[test]
     fn checkpoints_choose_shallow_boundaries_and_share_equal_states() {
         let mut cache = Checkpoints::default();
         let block = format!("void f() {{\n{}}}\n\n", "    int x;\n".repeat(137));
