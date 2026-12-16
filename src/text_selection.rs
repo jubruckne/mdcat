@@ -41,6 +41,26 @@ pub struct Point {
 }
 
 impl Point {
+    pub fn word(self, lines: &dyn Lines) -> Option<String> {
+        let line = lines.get(self.row)?.to_string();
+        let mut column = 0;
+        let mut start = 0;
+        for (index, grapheme) in line.grapheme_indices(true) {
+            let next = column + grapheme.width();
+            if !grapheme.starts_with(|ch: char| ch == '_' || ch.is_alphanumeric()) {
+                if self.column < column {
+                    return Some(line[start..index].to_owned());
+                }
+                if self.column < next {
+                    return None;
+                }
+                start = index + grapheme.len();
+            }
+            column = next;
+        }
+        (self.column < column).then(|| line[start..].to_owned())
+    }
+
     pub fn at(column: u16, row: u16, area: Rect, scroll: usize) -> Self {
         Self {
             row: scroll
@@ -384,6 +404,21 @@ pub fn copy(text: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_uses_rendered_cells_across_spans() {
+        let text = Text::from(Line::from(vec![
+            ratatui::text::Span::raw("界.e\u{301}_"),
+            ratatui::text::Span::raw("42 end"),
+        ]));
+        let word = |column| Point { row: 0, column }.word(&text);
+        assert_eq!(word(1).as_deref(), Some("界"));
+        assert_eq!(word(2), None);
+        assert_eq!(word(4).as_deref(), Some("e\u{301}_42"));
+        assert_eq!(word(7), None);
+        assert_eq!(word(10).as_deref(), Some("end"));
+        assert_eq!(word(11), None);
+    }
 
     #[test]
     fn table_selection_stays_in_column_and_skips_rules() {

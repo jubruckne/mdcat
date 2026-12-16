@@ -347,6 +347,7 @@ pub fn run(
         let mut scroll = 0usize;
         let mut dragging_scrollbar = false;
         let mut pinned_table_click = None;
+        let mut last_text_click = None;
         let mut selection = crate::text_selection::Selection::default();
         let mut links = Vec::<pulldown_cmark_mdcat::ratatui::LinkRegion>::new();
         let mut selected: Option<String> = None;
@@ -1593,6 +1594,11 @@ pub fn run(
                 }
                 _ => true,
             };
+            let previous_click = if interrupts_jump {
+                last_text_click.take()
+            } else {
+                None
+            };
             match event {
                 Event::Paste(value) if grep_input.is_some() => {
                     if grep_input.as_mut().unwrap().paste(&value) {
@@ -2728,20 +2734,31 @@ pub fn run(
                             && mouse.row > area.y
                             && mouse.row < area.bottom().saturating_sub(1) =>
                     {
+                        let point = crate::text_selection::Point::at(
+                            mouse.column,
+                            mouse.row,
+                            selection_area,
+                            selection_scroll,
+                        );
                         if mouse.modifiers.is_empty() {
+                            if let Some(word) = double_clicked_word(
+                                previous_click,
+                                point,
+                                std::time::Instant::now(),
+                                document.lines(&text),
+                            ) {
+                                search.open_for(&document, scroll);
+                                search.find_word(word, point);
+                                selection = Default::default();
+                                code_hover.dismiss();
+                                status.clear();
+                                continue;
+                            }
                             pending_symbol_click = code_hover
                                 .destination_at(mouse.column, mouse.row)
                                 .map(|target| ((mouse.column, mouse.row), target.to_owned()));
                         }
-                        selection.start(
-                            crate::text_selection::Point::at(
-                                mouse.column,
-                                mouse.row,
-                                selection_area,
-                                selection_scroll,
-                            ),
-                            mouse.modifiers.contains(KeyModifiers::CONTROL),
-                        );
+                        selection.start(point, mouse.modifiers.contains(KeyModifiers::CONTROL));
                         selection.constrain_table(&table_bounds);
                         if let Some(diff) = &document.diff {
                             selection.constrain_diff(diff.selection_bounds());
@@ -2836,6 +2853,12 @@ pub fn run(
                                     mouse.row,
                                 )
                                 .map(|link| link.target.clone());
+                            }
+                            if open_target.is_none() && folded.is_none() && mouse.modifiers.is_empty() {
+                                let point = crate::text_selection::Point::at(
+                                    mouse.column, mouse.row, selection_area, selection_scroll,
+                                );
+                                last_text_click = Some((point, std::time::Instant::now()));
                             }
                             if open_target.is_none() {
                                 if let Some(json) = document.json.as_mut() {
@@ -3251,6 +3274,19 @@ fn zero_match_notice_style(
     ))
 }
 
+fn double_clicked_word(
+    previous: Option<(crate::text_selection::Point, std::time::Instant)>,
+    point: crate::text_selection::Point,
+    now: std::time::Instant,
+    lines: &dyn crate::text_selection::Lines,
+) -> Option<String> {
+    let (last, time) = previous?;
+    if last != point || now.duration_since(time) > std::time::Duration::from_millis(400) {
+        return None;
+    }
+    point.word(lines)
+}
+
 #[derive(Default)]
 struct Search {
     open: bool,
@@ -3265,6 +3301,7 @@ struct Search {
     start_scroll: usize,
     original_current: Option<usize>,
     pending_until: Option<std::time::Instant>,
+    clicked_word: Option<crate::text_selection::Point>,
     popup: FindPopup,
     nearby: NearbyFind,
 }
@@ -3480,9 +3517,26 @@ impl Search {
         self.pending_until = delay.map(|ms| now + std::time::Duration::from_millis(ms));
     }
 
+    fn find_word(&mut self, word: String, point: crate::text_selection::Point) {
+        self.input = word;
+        self.cursor = self.input.len();
+        let now = std::time::Instant::now();
+        self.input_changed(now);
+        // Run after lazy documents have indexed the remaining rows, without typing delay.
+        self.pending_until = Some(now);
+        self.clicked_word = Some(point);
+    }
+
     fn finish_pending(&mut self, text: &dyn crate::text_selection::Lines) -> Option<usize> {
         self.pending_until = None;
         self.rebuild(text);
+        if let Some(point) = self.clicked_word.take() {
+            self.current = self.matches.iter().position(|&(row, start, end)| {
+                row == point.row && (start..end).contains(&point.column)
+            });
+            // The clicked match is already visible. Keep the viewport in place.
+            return None;
+        }
         self.first_at_or_after(self.start_scroll)
     }
 
@@ -7200,6 +7254,28 @@ mod tests {
         let mut root = crate::json_view::JsonView::parse(source).unwrap();
         assert_eq!(json_left(&mut root, false), (false, true));
         assert_ne!(root.render(source, true), original);
+    }
+
+    #[test]
+    fn double_click_finds_the_clicked_occurrence_without_scrolling() {
+        use crate::text_selection::Point;
+        use std::time::{Duration, Instant};
+        let text = Text::from("a a");
+        let point = Point { row: 0, column: 2 };
+        let now = Instant::now();
+        let previous = Some((point, now));
+        let click = |column, ms| {
+            double_clicked_word(previous, Point { row: 0, column }, now + Duration::from_millis(ms), &text)
+        };
+        assert_eq!(click(0, 100), None);
+        assert_eq!(click(2, 401), None);
+        let mut search = Search::default();
+        search.find_word(click(2, 100).unwrap(), point);
+        assert_eq!(search.query, "a");
+        assert_eq!(search.cursor, 1);
+        assert!(search.pending_until.unwrap() <= Instant::now());
+        assert_eq!(search.finish_pending(&text), None);
+        assert_eq!(search.current, Some(1));
     }
 
     #[test]

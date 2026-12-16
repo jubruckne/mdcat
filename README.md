@@ -142,7 +142,8 @@ working directory in the footer. Escape or q closes only the deepest document wi
 at the original document, it exits the viewer. Backspace or Left also returns to the
 parent document and its previous scroll position. Relative paths resolve against the current
 document; heading fragments and table-of-contents links are supported. Press Ctrl+F to search
-the rendered document and highlight matches as you type. Press Enter to finish, Left/Right or
+the rendered document and highlight matches as you type. Double-click a word in the
+document to open Find with that word and highlight its matches. Press Enter to finish, Left/Right or
 `n`/`N` to move between matches, and Escape to clear the search. Existing file paths written as inline
 code are navigable too, resolving first against
 the document directory and then the nearest Git repository root. Existing path
