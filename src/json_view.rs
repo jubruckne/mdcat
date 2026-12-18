@@ -230,10 +230,12 @@ impl JsonView {
         }
     }
 
+    fn can_fold(&self, node: usize) -> bool {
+        self.count(node).is_some_and(|count| count > 0) && self.inline_numbers(node).is_none()
+    }
+
     fn has_child_rows(&self, node: usize) -> bool {
-        self.count(node).is_some_and(|count| count > 0)
-            && !self.collapsed.contains(&node)
-            && self.inline_numbers(node).is_none()
+        self.can_fold(node) && !self.collapsed.contains(&node)
     }
 
     fn append(&mut self, node: usize, depth: usize, key: Option<Range<usize>>, comma: bool) {
@@ -297,7 +299,7 @@ impl JsonView {
         };
         let node = row.node;
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
-        if self.count(node).is_none_or(|count| count == 0) {
+        if !self.can_fold(node) {
             return false;
         }
         if !self.collapsed.remove(&node) {
@@ -309,7 +311,7 @@ impl JsonView {
 
     pub fn collapse(&mut self) -> bool {
         let node = self.rows[self.cursor].node;
-        if self.count(node).is_some_and(|count| count > 0) && !self.collapsed.contains(&node) {
+        if self.has_child_rows(node) {
             self.collapsed.insert(node);
             self.rebuild(node);
             true
@@ -343,7 +345,7 @@ impl JsonView {
         self.collapsed.clear();
         if collapse && self.collapse_roots {
             for &root in &self.roots {
-                if self.count(root).is_some_and(|count| count > 0) {
+                if self.can_fold(root) {
                     self.collapsed.insert(root);
                 }
             }
@@ -353,9 +355,7 @@ impl JsonView {
         } else if collapse {
             // Keep the root open so its fields remain discoverable.
             for node in 0..self.nodes.len() {
-                if self.nodes[node].parent.is_some()
-                    && self.count(node).is_some_and(|count| count > 0)
-                {
+                if self.nodes[node].parent.is_some() && self.can_fold(node) {
                     self.collapsed.insert(node);
                 }
             }
@@ -379,9 +379,8 @@ impl JsonView {
                 depth += 1;
                 parent = self.nodes[index].parent;
             }
-            if self
-                .count(node)
-                .is_some_and(|count| count > 0 && (depth >= 2 || (depth == 1 && count > 8)))
+            if self.can_fold(node)
+                && (depth >= 2 || (depth == 1 && self.count(node).is_some_and(|count| count > 8)))
             {
                 self.collapsed.insert(node);
             }
@@ -759,14 +758,14 @@ mod tests {
     }
 
     #[test]
-    fn small_numeric_arrays_expand_in_place() {
+    fn small_numeric_arrays_always_stay_inline() {
         let source = "{\"shape\":[128000,\n2048],\"values\":[-0,1.20,3e+4,-5]}";
         let mut view = JsonView::parse(source).unwrap();
         let expanded = "{\n  \"shape\": [128000, 2048],\n  \"values\": [-0, 1.20, 3e+4, -5]\n}";
         assert_eq!(content(&view, source), expanded);
-        assert!(view.toggle(1));
-        assert!(content(&view, source).contains("\"shape\": [2],"));
-        assert!(view.expand());
+        view.select_row(1);
+        assert!(!view.toggle(1));
+        view.fold_all(true);
         assert_eq!(content(&view, source), expanded);
         assert!(!view.expand());
         assert_eq!(view.cursor, 1);
@@ -784,9 +783,23 @@ mod tests {
             assert!(content(&view, source).starts_with("[\n"));
         }
         let source = "[42]\n[1,2,3]";
-        let mut view = JsonView::parse_lines(source).unwrap();
-        view.fold_all(false);
+        let view = JsonView::parse_lines(source).unwrap();
         assert_eq!(content(&view, source), "[42]\n[1, 2, 3]");
+    }
+
+    #[test]
+    fn opening_folded_tensor_metadata_reveals_shape_immediately() {
+        let source = r#"{"tensors":[{"shape":[128000,2048],"axes":["rows","columns"]}]}"#;
+        let mut view = JsonView::parse_embedded(source).unwrap();
+        view.fold_all(true);
+        assert!(view.toggle(0));
+        view.prepare_for_height(2);
+        assert!(view.toggle(0));
+        assert!(view.toggle(1));
+        assert!(view.toggle(2));
+        let text = content(&view, source);
+        assert!(text.contains("\"shape\": [128000, 2048],"));
+        assert!(text.contains("\"axes\": [2]"));
     }
 
     #[test]
@@ -927,8 +940,6 @@ mod tests {
             })
             .unwrap();
         view.select_row(array);
-        assert!(view.collapse());
-        assert!(content(&view, source).contains("[3]"));
         assert!(!view.collapse()); // Move to the parent container.
         assert_eq!(
             &source[view.rows[view.cursor].key.clone().unwrap()],
@@ -965,7 +976,7 @@ mod tests {
         let folded = content(&overflowing, source);
         assert!(folded.contains("\"small\": {\n"));
         assert!(folded.contains("\"nested\": {…},"));
-        assert!(folded.contains("\"values\": [2]"));
+        assert!(folded.contains("\"values\": [1, 2]"));
         assert!(folded.contains("\"large\": [9],"));
         assert!(folded.contains("\"eight\": [\n"));
         overflowing.fold_all(false);

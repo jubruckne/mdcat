@@ -225,8 +225,8 @@ The normal less pager keeps its existing behavior.
 JSON files, JSON documents piped into `mdcat` (for example, `./make_json | mdcat`),
 and piped JSON Lines use a structured view with distinct colors for keys, strings, numbers,
 and literals. Collapsed objects preview an identifying or first string-valued property, while collapsed
-arrays show their element count inside brackets. Expanded arrays of up to four numbers
-fit on one row, for example `"shape": [128000, 2048]`. Arrays with at least ten elements
+arrays show their element count inside brackets. Arrays of up to four numbers always
+show their values on one row and cannot be folded, for example `"shape": [128000, 2048]`. Arrays with at least ten elements
 also show their count when expanded. If the expanded tree exceeds
 the window height on opening, deeper containers and large first-level containers start collapsed.
 JSON Lines records start collapsed and can be expanded independently.
