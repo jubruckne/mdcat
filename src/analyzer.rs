@@ -7892,7 +7892,7 @@ mod tests {
         assert!(text.lines[rows[2].0].to_string().contains("clap"));
         assert_eq!(
             crate::file_changes::project(&[1..2], sources),
-            Vec::from([rows[2].0..rows[2].1 + 1]),
+            Vec::from([rows[2].0..rows[2].1 + 2]),
         );
         assert!(crate::table_chart::pinned_header(&text, &bounds, rows[2].0, 5).is_some());
 
@@ -8010,7 +8010,7 @@ mod tests {
     fn markdown_change_rows_follow_sorted_wrapped_tables_and_fenced_json() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("changes.md");
-        let source = "---\ntitle: Report\n---\n\n| Key | Details |\n| --- | --- |\n| zebra | many words that need more than one line |\n| apple | unchanged |\n\n> ```json\n> {\n>   \"keep\": 1,\n>   \"changed\": 42\n> }\n> ```\n";
+        let source = "---\ntitle: Report\n---\n\n| Key | Details |\n| --- | --- |\n| zebra | many words that need more than one line |\n| apple | unchanged |\n\n> ```json\n> {\n>   \"keep\": 1,\n>   \"changed\": 42\n> }\n> ```\n\n| Header only |\n| --- |\n";
         std::fs::write(&path, source).unwrap();
         let options = mdcat::RenderOptions {
             frontmatter: true,
@@ -8048,6 +8048,22 @@ mod tests {
             None,
         )
         .unwrap();
+        let top = table_rows[2].0 - 1;
+        let divider = table_rows[2].1 + 1;
+        let bottom = table_rows[4].1 + 1;
+        for row in [top, divider, table_rows[4].0 - 1, bottom] {
+            let rule = text.lines[row].to_string();
+            assert!(rule.contains('─') && rule.trim().chars().all(|c| c == '─'));
+        }
+        let project = |range| crate::file_changes::project(&[range], sources.clone());
+        assert_eq!(project(4..8), vec![top..bottom + 1]);
+        assert_eq!(project(4..5), vec![top..divider + 1]);
+        assert_eq!(project(5..6), vec![divider..divider + 1]);
+        assert_eq!(project(7..8), vec![table_rows[3].0..table_rows[4].0]);
+        assert_eq!(project(6..7), vec![table_rows[4].0..bottom + 1]);
+        let (first, last) = table_rows[5];
+        assert_eq!(project(16..17), vec![first - 1..last + 3]);
+        assert!(text.lines[last + 2].to_string().contains('─'));
         let ranges = crate::file_changes::project(&[6..7, 12..13], sources);
         assert_eq!(ranges.len(), 2);
         assert!(ranges[0].len() > 1);

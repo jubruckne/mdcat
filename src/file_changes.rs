@@ -154,6 +154,8 @@ impl LineAges {
 #[derive(Default)]
 pub(crate) struct MarkdownSources {
     pub(crate) table_lines: Vec<Option<usize>>,
+    // Logical row offsets of Markdown headers. TSV has no source delimiter line.
+    markdown_headers: Vec<usize>,
     code_lines: Vec<Vec<Option<usize>>>,
     prose_lines: Vec<Range<usize>>,
 }
@@ -207,6 +209,9 @@ impl MarkdownSources {
                     }
                 }
                 Event::Start(Tag::TableHead | Tag::TableRow) => {
+                    if matches!(event, Event::Start(Tag::TableHead)) {
+                        sources.markdown_headers.push(sources.table_lines.len());
+                    }
                     sources.table_lines.push(source_line(input_row(offset.start)));
                 }
                 Event::Start(Tag::CodeBlock(kind)) => {
@@ -248,12 +253,27 @@ impl MarkdownSources {
                 .map(|(lines, rows)| (lines.clone(), rows.clone())),
         );
         if self.table_lines.len() == table_rows.len() {
-            output.extend(self.table_lines.iter().zip(table_rows).filter_map(
-                |(&line, &(first, last))| {
-                    let line = line?;
-                    Some((line..line + 1, first..last + 1))
-                },
-            ));
+            // Extend only the change mapping. Hit testing and sorting still use
+            // the content rows, excluding the rules drawn by the renderer.
+            let mut headers = self.markdown_headers.iter().copied().peekable();
+            for (index, &(first, last)) in table_rows.iter().enumerate() {
+                let markdown_header = headers.next_if_eq(&index).is_some();
+                let header = markdown_header || index == 0;
+                let Some(line) = self.table_lines[index] else { continue };
+                let start = if header { first.saturating_sub(1) } else { first };
+                // A separator between wrapped rows belongs to the preceding row.
+                // The final row owns the bottom rule, even in a header-only table.
+                let end = if index + 1 == table_rows.len() || headers.peek() == Some(&(index + 1)) {
+                    last + 2 + usize::from(header)
+                } else {
+                    table_rows[index + 1].0
+                };
+                output.push((line..line + 1, start..end));
+                if markdown_header {
+                    // An alignment-only edit changes the rule beneath the header.
+                    output.push((line + 1..line + 2, last + 1..last + 2));
+                }
+            }
         }
         if self.code_lines.len() == code_rows.len() {
             for (lines, start) in self.code_lines.iter().zip(code_rows) {

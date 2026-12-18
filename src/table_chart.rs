@@ -959,7 +959,38 @@ fn hex_address(value: &str) -> Option<u64> {
 
 fn display_value(raw: &str, value: Option<f64>) -> String {
     if value.is_some() {
-        raw.to_owned()
+        // Round only long decimals in the label, preserving signs, units, and
+        // shorter source precision. Bar lengths still use the original value.
+        static DECIMAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"[0-9]*(?:,[0-9]{3})*\.[0-9]{6,}").unwrap()
+        });
+        DECIMAL
+            .replace_all(raw, |digits: &regex::Captures<'_>| {
+                let number = &digits[0];
+                let end = number.find('.').unwrap() + 6;
+                let mut rounded = number.as_bytes()[..end].to_vec();
+                // Round the source digits directly so decimal ties and grouped
+                // integers survive conversion without floating-point error.
+                if number.as_bytes()[end] >= b'5' {
+                    let mut carry = true;
+                    for digit in rounded.iter_mut().rev().filter(|d| d.is_ascii_digit()) {
+                        if *digit != b'9' {
+                            *digit += 1;
+                            carry = false;
+                            break;
+                        }
+                        *digit = b'0';
+                    }
+                    if carry {
+                        if rounded.get(3) == Some(&b',') {
+                            rounded.insert(0, b',');
+                        }
+                        rounded.insert(0, b'1');
+                    }
+                }
+                String::from_utf8(rounded).unwrap()
+            })
+            .into_owned()
     } else if raw.is_empty() {
         "∅".to_owned()
     } else {
@@ -1026,6 +1057,109 @@ fn chart_at(
             source_rows,
             row_headers: None,
         })
+}
+
+fn clustered(min: f64, max: f64) -> bool {
+    min < max
+        && min.is_sign_negative() == max.is_sign_negative()
+        && min.abs().min(max.abs()) >= 0.9 * min.abs().max(max.abs())
+}
+
+// Use the whole series for the scale, even when only some rows are visible.
+fn draw_series(
+    frame: &mut ratatui::Frame<'_>,
+    plot: Rect,
+    groups: Vec<BarGroup>,
+    values: impl Iterator<Item = f64>,
+    no_colour: bool,
+) {
+    let (min, max) = values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+        (lo.min(v), hi.max(v))
+    });
+    let label_width = groups
+        .iter()
+        .map(|g| g.label.width())
+        .max()
+        .unwrap_or(0)
+        .min(16) as u16;
+    let left = plot
+        .x
+        .saturating_add(label_width + u16::from(label_width > 0));
+    let width = plot.right().saturating_sub(left);
+    if clustered(min, max) && width >= 8 && plot.height >= 3 {
+        let axis = plot.bottom() - 2;
+        let buffer = frame.buffer_mut();
+        for (row, group) in groups.iter().take(usize::from(plot.height - 2)).enumerate() {
+            let y = plot.y + row as u16;
+            buffer.set_stringn(
+                plot.x,
+                y,
+                &group.label,
+                label_width as usize,
+                Style::default(),
+            );
+            let value = group.values[0];
+            if !value.is_finite() {
+                continue;
+            }
+            // Two horizontal Braille positions per cell, centered vertically.
+            let dot = ((value - min) / (max - min) * f64::from(2 * width - 1)).round() as u16;
+            let color = group
+                .bar_colors
+                .first()
+                .copied()
+                .flatten()
+                .unwrap_or(Color::Cyan);
+            buffer[(left + dot / 2, y)]
+                .set_symbol(if dot % 2 == 0 { "⠆" } else { "⠰" })
+                .set_fg(if no_colour { Color::Reset } else { color });
+        }
+        let style = if no_colour {
+            Style::default()
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let rule = format!("└{:─^w$}┘", " zoom ", w = usize::from(width - 2));
+        buffer.set_string(left, axis, rule, style);
+        let mut low = display_value(&min.to_string(), Some(min));
+        let mut high = display_value(&max.to_string(), Some(max));
+        if low == high || low.width() + high.width() >= usize::from(width) {
+            low = "min".into();
+            high = "max".into();
+        }
+        buffer.set_string(left, axis + 1, low, Style::default());
+        buffer.set_string(
+            plot.right() - high.width() as u16,
+            axis + 1,
+            high,
+            Style::default(),
+        );
+        return;
+    }
+
+    let (min, max) = (min.min(0.0), max.max(0.0));
+    let (min, max) = if min == max { (0.0, 1.0) } else { (min, max) };
+    let mut value_axis = Axis::new().grid(false).bounds(min, max);
+    let mut category_axis = Axis::new();
+    if no_colour {
+        value_axis = value_axis
+            .style(Style::default())
+            .label_style(Style::default());
+        category_axis = category_axis
+            .style(Style::default())
+            .label_style(Style::default());
+    }
+    frame.render_widget(
+        BarChart::new(groups)
+            .orientation(BarOrientation::Horizontal)
+            .bar_width(1)
+            .bar_gap(0)
+            .group_gap(0)
+            .colors(vec![if no_colour { Color::Reset } else { Color::Cyan }])
+            .value_axis(value_axis)
+            .category_axis(category_axis),
+        plot,
+    );
 }
 
 /// Draw a column-header chart on the same screen lines as the table rows.
@@ -1126,14 +1260,6 @@ pub fn draw_column_aligned(
     let rect = Rect::new(left, top, width, slots as u16 + 4);
     let mut groups = Vec::with_capacity(slots);
     let mut values = Vec::with_capacity(slots);
-    let mut min = 0.0_f64;
-    let mut max = 0.0_f64;
-    for (_, _, value) in &chart.rows {
-        if let Some(value) = value {
-            min = min.min(*value);
-            max = max.max(*value);
-        }
-    }
     for offset in 0..slots {
         let line = first_line + offset;
         let entry = chart
@@ -1172,9 +1298,6 @@ pub fn draw_column_aligned(
             values.push(Line::default());
         }
     }
-    if min == max {
-        (min, max) = (0.0, 1.0);
-    }
     frame.render_widget(Clear, rect);
     let border = if no_colour {
         Style::default()
@@ -1198,25 +1321,12 @@ pub fn draw_column_aligned(
         .unwrap_or(u16::MAX)
         .min(inner.width.saturating_sub(3));
     let plot = Rect::new(inner.x, inner.y, inner.width - value_width, inner.height);
-    let mut value_axis = Axis::new().grid(false).bounds(min, max);
-    let mut category_axis = Axis::new();
-    if no_colour {
-        value_axis = value_axis
-            .style(Style::default())
-            .label_style(Style::default());
-        category_axis = category_axis
-            .style(Style::default())
-            .label_style(Style::default());
-    }
-    frame.render_widget(
-        BarChart::new(groups)
-            .orientation(BarOrientation::Horizontal)
-            .bar_width(1)
-            .bar_gap(0)
-            .group_gap(0)
-            .value_axis(value_axis)
-            .category_axis(category_axis),
+    draw_series(
+        frame,
         plot,
+        groups,
+        chart.rows.iter().filter_map(|row| row.2),
+        no_colour,
     );
     if value_width > 0 {
         frame.render_widget(
@@ -1273,7 +1383,7 @@ pub fn draw(
         } else {
             (chart_area.x, mouse.1)
         };
-        draw_all(frame, chart_area, chart_mouse, &chart, no_colour);
+        draw_all(frame, chart_area, chart_mouse, scroll, &chart, no_colour);
         return;
     }
     let Some(chart) = row_chart_at(text, bounds, table_rows, row, col)
@@ -1376,36 +1486,13 @@ pub fn draw(
             }
         })
         .collect();
-    let color = if no_colour { Color::Reset } else { Color::Cyan };
-    let min = chart
-        .rows
-        .iter()
-        .filter_map(|row| row.2)
-        .fold(0.0_f64, f64::min);
-    let max = chart
-        .rows
-        .iter()
-        .filter_map(|row| row.2)
-        .fold(0.0_f64, f64::max);
-    let (min, max) = if min == max { (0.0, 1.0) } else { (min, max) };
-    let mut value_axis = Axis::new().grid(false).bounds(min, max);
-    let mut category_axis = Axis::new();
-    if no_colour {
-        value_axis = value_axis
-            .style(Style::default())
-            .label_style(Style::default());
-        category_axis = category_axis
-            .style(Style::default())
-            .label_style(Style::default());
-    }
-    let bars = BarChart::new(groups)
-        .orientation(BarOrientation::Horizontal)
-        .bar_width(1)
-        .group_gap(0)
-        .colors(vec![color])
-        .value_axis(value_axis)
-        .category_axis(category_axis);
-    frame.render_widget(bars, plot);
+    draw_series(
+        frame,
+        plot,
+        groups,
+        chart.rows.iter().filter_map(|row| row.2),
+        no_colour,
+    );
     if value_width > 0 {
         let values = chart
             .rows
@@ -1435,43 +1522,53 @@ fn draw_all(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
     mouse: (u16, u16),
+    scroll: usize,
     chart: &AllChart,
     no_colour: bool,
 ) {
     let count = all_series_count(chart, area, no_colour);
+    let source_rows = &chart.source_rows;
     let chart = chart.transpose();
     let available_height = usize::from(area.height.saturating_sub(2));
     let available_width = usize::from(area.width.saturating_sub(2)).min(160);
     if count == 0 || available_width < 24 {
         return;
     }
-    let value_width = chart
-        .rows
-        .iter()
-        .flat_map(|(_, values)| {
-            values
-                .iter()
-                .take(count)
-                .map(|(raw, value)| display_value(raw, *value).width())
-        })
-        .max()
-        .unwrap_or(0)
-        .saturating_add(if no_colour { 2 } else { 0 })
-        .min(30);
-    let panel_width = (24 + 1 + value_width)
-        .max(30)
-        .min(available_width.saturating_sub(2));
-    let per_row = ((available_width.saturating_sub(1)) / (panel_width + 1))
-        .max(1)
-        .min(chart.rows.len());
+    const COLUMN_GAP: usize = 2;
+    const ROW_GAP: usize = 1;
     let panel_height = count + 3; // title, bars, axis and tick labels
-    let panel_rows = available_height.saturating_sub(2) / panel_height;
-    let visible = chart.rows.len().min(panel_rows * per_row);
-    if visible == 0 {
-        return;
+    let panel_rows = (available_height.saturating_sub(2) + ROW_GAP) / (panel_height + ROW_GAP);
+    // A long value (such as a confidence interval) only widens its own panel.
+    let mut panels = Vec::new();
+    let mut grid_width = 0;
+    let mut row = 0;
+    let mut x = 0;
+    for (_, values) in &chart.rows {
+        let value_width = values
+            .iter()
+            .take(count)
+            .map(|(raw, value)| display_value(raw, *value).width())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(if no_colour { 2 } else { 0 })
+            .min(30);
+        let width = (24 + 1 + value_width).max(30).min(available_width - 2);
+        if x + width > available_width - 2 {
+            row += 1;
+            x = 0;
+        }
+        if row >= panel_rows {
+            break;
+        }
+        panels.push((row, x, width, value_width));
+        grid_width = grid_width.max(x + width);
+        x += width + COLUMN_GAP;
     }
-    let displayed_rows = visible.div_ceil(per_row);
-    let height = u16::try_from(2 + displayed_rows * panel_height).unwrap();
+    let Some(&(last_row, ..)) = panels.last() else {
+        return;
+    };
+    let visible = panels.len();
+    let height = u16::try_from(2 + panel_height + last_row * (panel_height + ROW_GAP)).unwrap();
     let title = if visible < chart.rows.len() || count < chart.columns.len() {
         format!(
             "Separate scales · columns {visible}/{} · rows {count}/{}",
@@ -1481,18 +1578,32 @@ fn draw_all(
     } else {
         "All numeric columns · separate scales".to_owned()
     };
-    let content_width = (per_row * panel_width + per_row.saturating_sub(1)).max(title.width());
+    let content_width = grid_width.max(title.width());
     let width = u16::try_from((content_width + 2).min(available_width)).unwrap();
     let left = mouse
         .0
         .saturating_add(2)
         .min(area.right().saturating_sub(width + 1))
         .max(area.x + 1);
-    let top = if mouse.1.saturating_add(height) < area.bottom() {
-        mouse.1 + 1
-    } else {
-        mouse.1.saturating_sub(height).max(area.y + 1)
-    };
+    // The border and panel title occupy the two lines above the first bar.
+    // Preserve the full grid when wrapped table rows need extra space.
+    let aligned = source_rows.get(..count).and_then(|rows| {
+        let first = rows[0].0;
+        let offset = u16::try_from(first.checked_sub(scroll)?).ok()?;
+        let top = area.y.checked_add(offset.checked_sub(1)?)?;
+        let extra = u16::try_from(rows[count - 1].0 - first + 1 - count).ok()?;
+        let bottom = top.checked_add(height)?.checked_add(extra)?;
+        (top > area.y && bottom < area.bottom()).then_some((top, extra))
+    });
+    let (top, extra) = aligned.unwrap_or_else(|| {
+        let top = if mouse.1.saturating_add(height) < area.bottom() {
+            mouse.1 + 1
+        } else {
+            mouse.1.saturating_sub(height).max(area.y + 1)
+        };
+        (top, 0)
+    });
+    let height = height + extra;
     let rect = Rect::new(left, top, width, height);
     frame.render_widget(Clear, rect);
     let border = if no_colour {
@@ -1508,21 +1619,25 @@ fn draw_all(
         rect,
     );
     let inner = Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
-    let actual_panel_width =
-        ((usize::from(inner.width) - per_row.saturating_sub(1)) / per_row).min(panel_width);
-    let colors: Vec<_> = (0..count)
-        .map(|i| {
-            if no_colour {
-                Color::Reset
-            } else {
-                CHART_COLORS[i % CHART_COLORS.len()]
-            }
-        })
-        .collect();
-    for (index, (label, values)) in chart.rows.iter().take(visible).enumerate() {
-        let x = inner.x + ((index % per_row) * (actual_panel_width + 1)) as u16;
-        let y = inner.y + ((index / per_row) * panel_height) as u16;
-        let panel = Rect::new(x, y, actual_panel_width as u16, panel_height as u16);
+    let compact: Vec<_> = (0..count).map(Some).collect();
+    let mut expanded = Vec::new();
+    if extra > 0 {
+        expanded.resize(count + usize::from(extra), None);
+        for (i, &(line, _)) in source_rows.iter().take(count).enumerate() {
+            expanded[line - source_rows[0].0] = Some(i);
+        }
+    }
+    for ((label, values), (row, offset, panel_width, value_width)) in chart.rows.iter().zip(panels)
+    {
+        let slots = if row == 0 && extra > 0 {
+            &expanded
+        } else {
+            &compact
+        };
+        let x = inner.x + offset as u16;
+        let y =
+            inner.y + (row * (panel_height + ROW_GAP)) as u16 + if row == 0 { 0 } else { extra };
+        let panel = Rect::new(x, y, panel_width as u16, (slots.len() + 3) as u16);
         frame.render_widget(
             Paragraph::new(label.as_str()),
             Rect::new(panel.x, panel.y, panel.width, 1),
@@ -1534,49 +1649,34 @@ fn draw_all(
             panel.x,
             panel.y + 1,
             panel.width - values_width,
-            (count + 2) as u16,
+            panel.height - 1,
         );
-        let (min, max) = values
+        let groups = slots
             .iter()
-            .filter_map(|(_, value)| *value)
-            .fold((0.0_f64, 0.0_f64), |(min, max), value| {
-                (min.min(value), max.max(value))
-            });
-        let (min, max) = if min == max { (0.0, 1.0) } else { (min, max) };
-        let mut value_axis = Axis::new().grid(false).bounds(min, max);
-        let mut category_axis = Axis::new();
-        if no_colour {
-            value_axis = value_axis
-                .style(Style::default())
-                .label_style(Style::default());
-            category_axis = category_axis
-                .style(Style::default())
-                .label_style(Style::default());
-        }
-        let group = BarGroup::new(
-            "",
-            values
-                .iter()
-                .take(count)
-                .map(|(_, value)| value.unwrap_or(f64::NAN)),
-        );
-        frame.render_widget(
-            BarChart::new(vec![group])
-                .orientation(BarOrientation::Horizontal)
-                .bar_width(1)
-                .bar_gap(0)
-                .group_gap(0)
-                .colors(colors.clone())
-                .value_axis(value_axis)
-                .category_axis(category_axis),
+            .map(|slot| {
+                let value = slot.and_then(|i| values[i].1).unwrap_or(f64::NAN);
+                let color = match slot {
+                    Some(i) if !no_colour => CHART_COLORS[i % CHART_COLORS.len()],
+                    _ => Color::Reset,
+                };
+                BarGroup::new("", [value]).bar_color(0, color)
+            })
+            .collect();
+        draw_series(
+            frame,
             plot,
+            groups,
+            values.iter().filter_map(|(_, v)| *v),
+            no_colour,
         );
         if values_width > 0 {
-            let lines: Vec<_> = values
+            let lines: Vec<_> = slots
                 .iter()
-                .take(count)
-                .enumerate()
-                .map(|(index, (raw, value))| {
+                .map(|&slot| {
+                    let Some(index) = slot else {
+                        return Line::default();
+                    };
+                    let (raw, value) = &values[index];
                     Line::raw(if no_colour {
                         format!(
                             " {} {}",
@@ -1590,7 +1690,7 @@ fn draw_all(
                 .collect();
             frame.render_widget(
                 Paragraph::new(lines),
-                Rect::new(plot.right(), plot.y, values_width, count as u16),
+                Rect::new(plot.right(), plot.y, values_width, slots.len() as u16),
             );
         }
     }
@@ -1599,6 +1699,97 @@ fn draw_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_requires_distinct_values_within_ten_percent() {
+        assert!(clustered(90.0, 100.0));
+        assert!(clustered(-100.0, -90.0));
+        assert!(!clustered(89.99, 100.0));
+        assert!(!clustered(-1.0, 1.0));
+        assert!(!clustered(2.0, 2.0));
+        assert!(!clustered(0.0, 0.0));
+    }
+
+    #[test]
+    fn zoom_tracks_kl_values_and_keeps_wrapped_lines_empty() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let text = Text::from(vec![
+            Line::raw(" Name       KL 1"),
+            Line::raw(" ─────────────────────"),
+            Line::raw(" Long       0.057118"),
+            Line::raw(" name"),
+            Line::raw(" Beta       0.057184"),
+            Line::raw(" Gamma      0.055952"),
+        ]);
+        let bounds = [0, 2, 3, 4, 5]
+            .map(|i| (i, vec![(1, 10), (12, 21)]))
+            .to_vec();
+        let rows = vec![(0, 0), (2, 3), (4, 4), (5, 5)];
+        let area = Rect::new(0, 0, 100, 20);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        for plain in [false, true] {
+            terminal
+                .draw(|frame| {
+                    assert!(draw_column_aligned(
+                        frame,
+                        area,
+                        0,
+                        area,
+                        0,
+                        &text,
+                        &bounds,
+                        &rows,
+                        (15, 1),
+                        plain
+                    ));
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let line = |y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
+            let dot = |y| (0..100).find(|&x| matches!(buf[(x, y)].symbol(), "⠆" | "⠰"));
+            assert!(line(3).contains("0.05712"));
+            assert_eq!(dot(4), None);
+            assert!(dot(6).unwrap() < dot(3).unwrap());
+            assert!(dot(3).unwrap() < dot(5).unwrap());
+            assert!(line(7).contains("zoom"));
+            assert!(line(8).contains("0.05595"));
+            assert!(line(8).contains("0.05718"));
+            if plain {
+                assert!(line(5).contains("2 0.05718"));
+            } else {
+                assert_eq!(buf[(dot(5).unwrap(), 5)].fg, CHART_COLORS[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn grid_zooms_only_clustered_columns() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let chart = AllChart {
+            columns: vec!["Close".into(), "Wide".into()],
+            rows: vec![
+                (
+                    "A".into(),
+                    vec![("95".into(), Some(95.0)), ("2".into(), Some(2.0))],
+                ),
+                (
+                    "B".into(),
+                    vec![("100".into(), Some(100.0)), ("8".into(), Some(8.0))],
+                ),
+            ],
+            source_rows: vec![(2, 2), (3, 3)],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| draw_all(frame, frame.area(), (3, 1), 0, &chart, false))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let display = (0..12)
+            .flat_map(|y| (0..100).map(move |x| buf[(x, y)].symbol()))
+            .collect::<String>();
+        assert_eq!(display.matches("zoom").count(), 1);
+        assert!(display.contains('⠆') && display.contains('⠰') && display.contains('█'));
+    }
 
     #[test]
     fn column_chart_aligns_with_visible_wrapped_rows_and_colors_headers() {
@@ -1682,6 +1873,104 @@ mod tests {
     }
 
     #[test]
+    fn top_charts_follow_wrapped_labels_when_the_grid_fits() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let chart = AllChart {
+            columns: vec!["A".into(), "B".into(), "C".into()],
+            rows: vec![
+                ("Long label".into(), vec![("11".into(), Some(11.0)); 3]),
+                ("Short".into(), vec![("22".into(), Some(22.0)); 3]),
+            ],
+            source_rows: vec![(14, 15), (16, 16)],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        for height in [20, 15] {
+            terminal
+                .draw(|frame| {
+                    draw_all(
+                        frame,
+                        Rect::new(0, 0, 80, height),
+                        (3, 3),
+                        10,
+                        &chart,
+                        false,
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let line = |y| (6..68).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+            if height == 20 {
+                assert_eq!(line(5).matches("11").count(), 2);
+                assert!(!line(6).contains("22"));
+                assert_eq!(line(7).matches("22").count(), 2);
+                assert!(line(11).starts_with("C"));
+            } else {
+                // Compact placement still shows all three charts.
+                assert_eq!(line(3).matches("11").count(), 2);
+                assert_eq!(line(4).matches("22").count(), 2);
+                assert!(line(8).starts_with("C"));
+            }
+        }
+    }
+
+    #[test]
+    fn chart_labels_round_to_at_most_five_decimal_places() {
+        for (raw, expected) in [
+            ("0.057118", "0.05712"),
+            ("0.057184", "0.05718"),
+            ("0.543210", "0.54321"),
+            ("0.010", "0.010"),
+            ("1,999.999999", "2,000.00000"),
+            ("999,999.999995", "1,000,000.00000"),
+            ("0.123455", "0.12346"),
+            ("32", "32"),
+            ("−0.999999 ms", "−1.00000 ms"),
+            (
+                "+0.123456% [-2.00, +3.771234]",
+                "+0.12346% [-2.00, +3.77123]",
+            ),
+            ("1.234567e-8", "1.23457e-8"),
+        ] {
+            assert_eq!(display_value(raw, number(raw)), expected);
+        }
+    }
+
+    #[test]
+    fn long_intervals_only_widen_their_own_chart() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let chart = AllChart {
+            columns: vec!["A".into(), "B".into(), "Change".into()],
+            rows: vec![
+                (
+                    "Label".into(),
+                    vec![
+                        ("0.123456".into(), Some(0.123456)),
+                        ("0.543210".into(), Some(0.543210)),
+                        ("+0.82% [-2.00, +3.77]".into(), Some(0.82)),
+                    ]
+                );
+                2
+            ],
+            source_rows: vec![(2, 2), (3, 3)],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(130, 12)).unwrap();
+        terminal
+            .draw(|frame| draw_all(frame, Rect::new(0, 0, 130, 12), (3, 1), 0, &chart, false))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let line = |y| {
+            (0..130)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert!(line(2).contains("Change"));
+        assert!(line(3).contains("0.12346  "));
+        assert!(line(3).contains("+0.82% [-2.00, +3.77]"));
+        assert_eq!(buffer[(40, 2)].symbol(), "B");
+        assert_eq!(buffer[(74, 2)].symbol(), "C");
+    }
+
+    #[test]
     fn small_charts_fit_five_columns_and_seven_rows_in_a_medium_terminal() {
         use ratatui::{backend::TestBackend, Terminal};
         let chart = AllChart {
@@ -1703,7 +1992,7 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
         terminal
-            .draw(|frame| draw_all(frame, Rect::new(0, 0, 80, 40), (3, 1), &chart, false))
+            .draw(|frame| draw_all(frame, Rect::new(0, 0, 80, 40), (3, 1), 0, &chart, false))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let rendered: String = (0..40)
@@ -1717,6 +2006,12 @@ mod tests {
             "the tooltip should not include a legend"
         );
         assert!(rendered.contains("separate scales"));
+        // Each panel is 30 columns by 10 rows, with two blank columns and one blank row between panels.
+        assert_eq!(buffer[(6, 3)].symbol(), "M");
+        assert_eq!(buffer[(38, 3)].symbol(), "M");
+        assert_eq!(buffer[(6, 14)].symbol(), "M");
+        assert!((6..68).all(|x| buffer[(x, 13)].symbol() == " "));
+        assert!((3..35).all(|y| (36..38).all(|x| buffer[(x, y)].symbol() == " ")));
     }
 
     #[test]
@@ -1941,7 +2236,13 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(3, 3)].fg, CHART_COLORS[0]);
         assert_eq!(buffer[(3, 4)].fg, CHART_COLORS[1]);
-        assert_ne!(buffer[(12, 3)].fg, CHART_COLORS[0]);
+        let line = |y| {
+            (12..98)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert!(line(3).contains("−2.5 ms") && line(3).contains("0.1 ms"));
+        assert!(line(4).contains("1.0 ms") && line(4).contains("0.2 ms"));
         terminal
             .draw(|frame| {
                 highlight_all_chart_rows(
