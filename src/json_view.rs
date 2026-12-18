@@ -216,6 +216,26 @@ impl JsonView {
         }
     }
 
+    fn inline_numbers(&self, node: usize) -> Option<&[usize]> {
+        match &self.nodes[node].kind {
+            Kind::Array(items)
+                if (1..=4).contains(&items.len())
+                    && items
+                        .iter()
+                        .all(|&id| matches!(self.nodes[id].kind, Kind::Number)) =>
+            {
+                Some(items)
+            }
+            _ => None,
+        }
+    }
+
+    fn has_child_rows(&self, node: usize) -> bool {
+        self.count(node).is_some_and(|count| count > 0)
+            && !self.collapsed.contains(&node)
+            && self.inline_numbers(node).is_none()
+    }
+
     fn append(&mut self, node: usize, depth: usize, key: Option<Range<usize>>, comma: bool) {
         self.rows.push(Row {
             node,
@@ -224,7 +244,7 @@ impl JsonView {
             closing: false,
             comma,
         });
-        if self.count(node).is_some_and(|count| count > 0) && !self.collapsed.contains(&node) {
+        if self.has_child_rows(node) {
             let children = self.children(node);
             let count = children.len();
             for (index, (key, child)) in children.into_iter().enumerate() {
@@ -311,7 +331,7 @@ impl JsonView {
             self.rebuild(node);
             true
         } else {
-            if self.count(node).is_some_and(|count| count > 0) {
+            if self.has_child_rows(node) {
                 self.move_by(1);
             }
             false
@@ -455,9 +475,7 @@ impl JsonView {
             }
             let bytes = if row.closing {
                 node.range.end - 1..node.range.end
-            } else if self.count(row.node).is_some_and(|count| count > 0)
-                && !self.collapsed.contains(&row.node)
-            {
+            } else if self.has_child_rows(row.node) {
                 node.range.start..node.range.start + 1
             } else {
                 node.range.clone()
@@ -580,6 +598,16 @@ impl JsonView {
                                     spans.push(Span::styled(count.to_string(), muted));
                                     spans.push(Span::raw("]"));
                                 }
+                            } else if let Some(items) = self.inline_numbers(row.node) {
+                                spans.push(Span::raw("["));
+                                for (index, &id) in items.iter().enumerate() {
+                                    if index > 0 {
+                                        spans.push(Span::raw(", "));
+                                    }
+                                    let token = &source[self.nodes[id].range.clone()];
+                                    spans.push(Span::styled(token.to_owned(), number));
+                                }
+                                spans.push(Span::raw("]"));
                             } else {
                                 spans.push(Span::raw(match (object, count == 0) {
                                     (true, true) => "{}",
@@ -587,9 +615,6 @@ impl JsonView {
                                     (true, false) => "{",
                                     (false, false) => "[",
                                 }));
-                            }
-                            if (folded || count == 0) && row.comma {
-                                spans.push(Span::raw(","));
                             }
                             if !object && !folded && count >= 10 {
                                 spans.push(Span::styled(format!(" ({count})"), muted));
@@ -603,7 +628,7 @@ impl JsonView {
                             spans.push(Span::styled(source[node.range.clone()].to_owned(), style));
                         }
                     }
-                    if row.comma && (row.closing || count.is_none()) {
+                    if row.comma && (row.closing || !self.has_child_rows(row.node)) {
                         spans.push(Span::raw(","));
                     }
                     Line::from(spans)
@@ -731,6 +756,37 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn small_numeric_arrays_expand_in_place() {
+        let source = "{\"shape\":[128000,\n2048],\"values\":[-0,1.20,3e+4,-5]}";
+        let mut view = JsonView::parse(source).unwrap();
+        let expanded = "{\n  \"shape\": [128000, 2048],\n  \"values\": [-0, 1.20, 3e+4, -5]\n}";
+        assert_eq!(content(&view, source), expanded);
+        assert!(view.toggle(1));
+        assert!(content(&view, source).contains("\"shape\": [2],"));
+        assert!(view.expand());
+        assert_eq!(content(&view, source), expanded);
+        assert!(!view.expand());
+        assert_eq!(view.cursor, 1);
+        let mut rows = Vec::new();
+        view.source_rows(&mut rows);
+        assert!(rows
+            .iter()
+            .any(|(bytes, row)| { &source[bytes.clone()] == "[128000,\n2048]" && *row == (1..2) }));
+    }
+
+    #[test]
+    fn inline_arrays_require_at_most_four_numbers() {
+        for source in ["[1,2,3,4,5]", "[1,true]", "[1,\"2\"]", "[null]", "[[1]]"] {
+            let view = JsonView::parse(source).unwrap();
+            assert!(content(&view, source).starts_with("[\n"));
+        }
+        let source = "[42]\n[1,2,3]";
+        let mut view = JsonView::parse_lines(source).unwrap();
+        view.fold_all(false);
+        assert_eq!(content(&view, source), "[42]\n[1, 2, 3]");
     }
 
     #[test]

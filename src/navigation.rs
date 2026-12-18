@@ -467,7 +467,8 @@ impl Document {
             )?));
         }
         document.path = self.path.clone();
-        document.title = Some(entry.name);
+        let model = self.path.file_name().context("Missing model filename")?;
+        document.title = Some(format!("{}/{}", model.to_string_lossy(), entry.name));
         Ok(document)
     }
 
@@ -1347,7 +1348,7 @@ mod tests {
         assert!(scalar.data.shape.is_empty());
         assert_eq!(scalar.data.value(0)?, "42");
         let config = doc.open_embedded(0, Default::default())?;
-        assert_eq!(config.title.as_deref(), Some("config.json"));
+        assert_eq!(config.title.as_deref(), Some("m4-scalar.TTT/config.json"));
         assert_eq!(config.source, r#"{"ok":true}"#);
         assert!(config.json.is_some() && !config.has_inline_model_metadata());
         assert!(doc.open_embedded(1, Default::default()).is_err());
@@ -1358,7 +1359,9 @@ mod tests {
         bytes[160] = 0xff;
         std::fs::write(&binary, bytes)?;
         let doc = Document::load(binary, Default::default())?;
-        let mut hex = doc.open_embedded(0, Default::default())?.hex.unwrap();
+        let embedded = doc.open_embedded(0, Default::default())?;
+        assert_eq!(embedded.title.as_deref(), Some("binary.ttt/config.json"));
+        let mut hex = embedded.hex.unwrap();
         assert_eq!(hex.position(), "0x0 / 11 B");
         assert!(hex.render(false, true)?.lines[1].to_string().starts_with("00000000  FF 22"));
         Ok(())
