@@ -1,4 +1,4 @@
-//! Maximum-absolute-value scaling factors for one GGUF tensor slice.
+//! Maximum-absolute-value scaling factors for one tensor slice.
 use anyhow::{bail, Result};
 use mdcat::gguf_view::TensorData;
 use std::sync::{

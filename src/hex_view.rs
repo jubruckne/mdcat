@@ -1,5 +1,5 @@
 //! Read-only byte inspection with aligned numeric columns for the visible rows.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
 use mdcat::binary::printable;
 use ratatui::{
@@ -88,6 +88,7 @@ impl Format {
 
 pub struct HexView {
     file: File,
+    base: usize,
     len: usize,
     digits: usize,
     cols: usize,
@@ -104,8 +105,15 @@ impl HexView {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())?;
+        Self::range(file, 0, len)
+    }
+
+    pub fn range(file: File, base: usize, len: usize) -> Result<Self> {
+        let end = base.checked_add(len).context("Byte range overflow")?;
+        anyhow::ensure!(end as u64 <= file.metadata()?.len(), "Truncated byte range");
         Ok(Self {
             file,
+            base,
             len,
             digits: format!("{:08X}", len.saturating_sub(1)).len(),
             cols: 16,
@@ -296,7 +304,7 @@ impl HexView {
         let start = self.top * self.cols;
         let end = (start + self.rows * self.cols).min(self.len);
         if self.start != start || self.cached.len() != end - start {
-            self.file.seek(SeekFrom::Start(start as u64))?;
+            self.file.seek(SeekFrom::Start((self.base + start) as u64))?;
             self.cached.resize(end - start, 0);
             self.file.read_exact(&mut self.cached)?;
             self.start = start;

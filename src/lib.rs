@@ -168,10 +168,7 @@ pub fn read_input<T: AsRef<str>>(filename: T) -> Result<(PathBuf, String)> {
         if let Some(overview) = build_view::render_overview(&path, true) {
             return Ok((path, overview));
         }
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        {
+        if gguf_view::matches(&path) {
             buffer = gguf_view::render(&path)?;
         } else {
             let artifact = if path.is_file() {

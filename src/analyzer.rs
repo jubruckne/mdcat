@@ -1285,7 +1285,7 @@ pub fn run(
                 let tensor_footer = document.tensor.as_ref().map(|view| view.footer());
                 let hint = if let Some((hint, _)) = search_footer.as_ref() {
                     hint.as_str()
-                } else if document.has_inline_gguf_metadata() && !status.is_empty() {
+                } else if document.has_inline_model_metadata() && !status.is_empty() {
                     status.as_str()
                 } else if let Some(path) = hovered_path.as_deref() {
                     path
@@ -1411,7 +1411,7 @@ pub fn run(
                         tensor.draw_hover(frame,area,settings.theme.is_dark,no_colour);
                     }
                 }
-                if hover_allowed && hovered.is_none() && !code_hover.visible() && !document.has_inline_gguf_metadata() && document.tensor.is_none() {
+                if hover_allowed && hovered.is_none() && !code_hover.visible() && !document.has_inline_model_metadata() && document.tensor.is_none() {
                     if let Some(mouse) = mouse_position {
                         let is_pinned = pinned_mouse_row(mouse.1).is_some();
                         let chart_scroll = if is_pinned { table_pin.unwrap().0 } else { table_body_scroll };
@@ -2271,6 +2271,7 @@ pub fn run(
                         || document.is_build_view
                         || document.parquet.is_some()
                         || document.image.is_some()
+                        || mdcat::gguf_view::ttt::matches(&document.path)
                         || !document.path.is_file()
                     {
                         status = " No editable file in this window ".into();
@@ -2429,7 +2430,7 @@ pub fn run(
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                         && document.json.is_some()
-                        && (!document.has_inline_gguf_metadata()
+                        && (!document.has_inline_model_metadata()
                             || (scroll < document.json.as_ref().unwrap().row_count()
                                 && !matches!(
                                     key.code,
@@ -3111,6 +3112,8 @@ pub fn run(
                         .is_some();
                     let mut next = if let Some(index) = target.strip_prefix("mdcat-tensor:") {
                         document.open_tensor(index.parse()?, options)?
+                    } else if let Some(index) = target.strip_prefix("mdcat-embedded:") {
+                        document.open_embedded(index.parse()?, options)?
                     } else if target == "mdcat-directory-diff:" {
                         document.open_directory_diff()?
                     } else if target == "mdcat-history-diff:" {
@@ -3460,7 +3463,7 @@ impl Search {
         self.original_current = self.current;
         self.nearby.scope = (document.image.is_none()
             && document.tensor.is_none()
-            && !document.has_inline_gguf_metadata()
+            && !document.has_inline_model_metadata()
             && document.path.is_file())
         .then(|| crate::find_files::Scope {
             source: document.path.clone(),
@@ -5736,7 +5739,7 @@ fn render_document_with_selection_metadata(
     if let Some(json) = document
         .json
         .as_ref()
-        .filter(|_| !document.has_inline_gguf_metadata())
+        .filter(|_| !document.has_inline_model_metadata())
     {
         if let Some(output) = source_rows {
             json.source_rows(output);
@@ -5820,7 +5823,7 @@ fn render_document_with_selection_metadata(
     };
     let mut link_depth = 0usize;
     let mut link_target = None;
-    let (events, mut sources) = if source_rows.is_some() && !document.has_inline_gguf_metadata() {
+    let (events, mut sources) = if source_rows.is_some() && !document.has_inline_model_metadata() {
         crate::file_changes::MarkdownSources::parse(input, &document.source, parse_options)
     } else {
         (
@@ -5925,7 +5928,7 @@ fn render_document_with_selection_metadata(
     if let Some(output) = source_rows {
         sources.rendered(&rows, &code_rows, &prose_rows, duplicate_title, output);
     }
-    if document.has_inline_gguf_metadata() {
+    if document.has_inline_model_metadata() {
         expand_tensor_row_links(&mut links, &rows, usize::from(table_width));
         for &(first, last) in &rows {
             let content = text.lines[first..=last]
@@ -5969,6 +5972,10 @@ fn render_document_with_selection_metadata(
     Ok(discover_file_links(document, text, links))
 }
 
+fn model_link(target: &str) -> bool {
+    target.starts_with("mdcat-tensor:") || target.starts_with("mdcat-embedded:")
+}
+
 fn expand_tensor_row_links(
     links: &mut Vec<pulldown_cmark_mdcat::ratatui::LinkRegion>,
     rows: &pulldown_cmark_mdcat::ratatui::TableRows,
@@ -5978,14 +5985,14 @@ fn expand_tensor_row_links(
         let Some(link) = links
             .iter()
             .find(|link| {
-                (first..=last).contains(&link.line) && link.target.starts_with("mdcat-tensor:")
+                (first..=last).contains(&link.line) && model_link(&link.target)
             })
             .cloned()
         else {
             continue;
         };
         links.retain(|link| {
-            !(first..=last).contains(&link.line) || !link.target.starts_with("mdcat-tensor:")
+            !(first..=last).contains(&link.line) || !model_link(&link.target)
         });
         for line in first..=last {
             let mut region = link.clone();
@@ -6175,7 +6182,7 @@ fn resolve_fragment<'a>(
             dest_url,
             title,
             id,
-        }) if !dest_url.starts_with("mdcat-tensor:")
+        }) if !model_link(&dest_url)
             && (dest_url.starts_with('#')
                 || crate::navigation::split_line_reference(&dest_url).is_some()) =>
         {
@@ -6230,7 +6237,7 @@ fn available_file_links(
     if let Some(json) = document
         .json
         .as_ref()
-        .filter(|_| !document.has_inline_gguf_metadata())
+        .filter(|_| !document.has_inline_model_metadata())
     {
         let mut targets = Vec::new();
         for string in json.strings(&document.source) {
@@ -7873,6 +7880,38 @@ mod tests {
         assert!(text.lines[ranges[1].start]
             .to_string()
             .contains("\"changed\": 42"));
+    }
+
+    #[test]
+    fn ttt_embedded_file_and_tensor_rows_have_separate_targets() {
+        let doc = crate::navigation::Document::load(
+            "tests/fixtures/m4-scalar.TTT".into(),
+            Default::default(),
+        ).unwrap();
+        let syntax = two_face::syntax::extra_newlines();
+        let settings = Settings {
+            terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
+            terminal_size: pulldown_cmark_mdcat::TerminalSize {
+                columns: 80,
+                ..Default::default()
+            },
+            syntax_set: &syntax,
+            theme: Default::default(),
+            syntax_theme: None,
+        };
+        let (text, links) = render_document_with_selection_metadata(
+            &doc, &doc.input, &settings,
+            &pulldown_cmark_mdcat::resources::NoopResourceHandler,
+            Default::default(), 80, &mut Vec::new(), &mut Vec::new(),
+            &std::collections::HashMap::new(), None, None,
+        ).unwrap();
+        for (name, target) in [
+            ("config.json", "mdcat-embedded:0"),
+            ("x|y[z]", "mdcat-tensor:0"),
+        ] {
+            let row = text.lines.iter().position(|line| line.to_string().contains(name)).unwrap();
+            assert!(links.iter().any(|link| link.line == row && link.target == target && link.start == 0));
+        }
     }
 
     #[test]

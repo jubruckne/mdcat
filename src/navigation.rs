@@ -209,12 +209,9 @@ impl Document {
     fn load_regular(path: PathBuf, options: mdcat::RenderOptions, metadata: &std::fs::Metadata) -> Result<Self> {
         // The model is reopened for tensor exploration. Retain its resolved
         // location rather than carrying launch-directory components into that view.
-        let path = if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        {
+        let path = if mdcat::gguf_view::matches(&path) {
             path.canonicalize()
-                .with_context(|| format!("Could not resolve GGUF file {}", path.display()))?
+                .with_context(|| format!("Could not resolve model file {}", path.display()))?
         } else {
             path
         };
@@ -266,10 +263,7 @@ impl Document {
                 project_root,
             });
         }
-        let source = if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        {
+        let source = if mdcat::gguf_view::matches(&path) {
             mdcat::gguf_view::render(&path)?
         } else {
             if let Some(artifact) = mdcat::build_view::render_artifact(&path, None)? {
@@ -282,7 +276,7 @@ impl Document {
             bail!("{} contains binary data", path.display());
         }
         let mut document = Self::from_source(path, source, options)?;
-        if !document.has_inline_gguf_metadata() {
+        if !document.has_inline_model_metadata() {
             if let Some(root) = &document.project_root {
                 document.file_changes = crate::file_changes::FileChanges::new(
                     &document.path,
@@ -322,23 +316,23 @@ impl Document {
             .and_then(|ext| ext.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let gguf_table = if extension == "gguf" {
+        let model_table = if mdcat::gguf_view::matches(&path) {
             let (overview, metadata) = source
                 .split_once("\n## Metadata\n\n```json\n")
-                .context("Missing GGUF metadata")?;
+                .context("Missing model metadata")?;
             let table = overview;
             let metadata = metadata
                 .strip_suffix("\n```\n")
-                .context("Invalid GGUF metadata")?;
+                .context("Invalid model metadata")?;
             let table = table.to_owned();
             source = metadata.to_owned();
             Some(table)
         } else {
             None
         };
-        let json = if extension == "gguf" {
+        let json = if model_table.is_some() {
             let mut json = crate::json_view::JsonView::parse_embedded(&source)
-                .context("Invalid GGUF metadata JSON")?;
+                .context("Invalid model metadata JSON")?;
             json.fold_all(true);
             json.select_row(0);
             json.toggle(0);
@@ -358,7 +352,7 @@ impl Document {
             extension = "json".to_owned();
         }
         let markdown =
-            ["md", "markdown", "mdown", "mkd", "mkdn", "gguf"].contains(&extension.as_str());
+            ["md", "markdown", "mdown", "mkd", "mkdn", "gguf", "ttt"].contains(&extension.as_str());
         let language = (!markdown).then(|| source_language(&extension).to_owned());
         let (body, frontmatter) = if markdown {
             pulldown_cmark_mdcat::split_frontmatter(&source)
@@ -377,7 +371,7 @@ impl Document {
         if let Some(width) = options.tabs {
             input = expand_tabs(&input, width).into_owned();
         }
-        if let Some(table) = gguf_table {
+        if let Some(table) = model_table {
             input = table;
         }
         let environment =
@@ -452,12 +446,33 @@ impl Document {
         Ok(document)
     }
 
-    pub fn has_inline_gguf_metadata(&self) -> bool {
-        self.json.is_some()
-            && self
-                .path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    pub fn open_embedded(&self, index: usize, options: mdcat::RenderOptions) -> Result<Self> {
+        anyhow::ensure!(self.has_inline_model_metadata(), "Missing model overview");
+        let entry = mdcat::gguf_view::ttt::embedded(&self.path, index)?;
+        let binary = entry.text.is_none();
+        let ext = if entry.name.ends_with(".json") {
+            "json"
+        } else {
+            "txt"
+        };
+        let mut document = Self::from_source(
+            self.path.with_extension(ext),
+            entry.text.unwrap_or_default(),
+            options,
+        )?;
+        if binary {
+            let file = std::fs::File::open(&self.path)?;
+            document.hex = Some(Box::new(crate::hex_view::HexView::range(
+                file, entry.offset, entry.len,
+            )?));
+        }
+        document.path = self.path.clone();
+        document.title = Some(entry.name);
+        Ok(document)
+    }
+
+    pub fn has_inline_model_metadata(&self) -> bool {
+        self.json.is_some() && self.language.is_none() && mdcat::gguf_view::matches(&self.path)
     }
 
     pub fn is_tsv_table(&self) -> bool {
@@ -770,8 +785,9 @@ impl Document {
     pub fn can_open(&self, target: &str) -> bool {
         target
             .strip_prefix("mdcat-tensor:")
+            .or_else(|| target.strip_prefix("mdcat-embedded:"))
             .is_some_and(|id| id.parse::<usize>().is_ok())
-            && self.has_inline_gguf_metadata()
+            && self.has_inline_model_metadata()
             || crate::table_diff::paths(target).is_some()
             || crate::git_links::commit_id(target).is_some() && self.commits.root.is_some()
             || self
@@ -1112,6 +1128,9 @@ impl Document {
         if let Some(index) = target.strip_prefix("mdcat-tensor:") {
             return Ok(format!("Tensor {index}"));
         }
+        if let Some(index) = target.strip_prefix("mdcat-embedded:") {
+            return Ok(format!("Embedded file {index}"));
+        }
         if let Some((before, after)) = crate::table_diff::paths(target) {
             return Ok(format!("Diff: {} → {}", before.display(), after.display()));
         }
@@ -1317,6 +1336,55 @@ mod tests {
     }
 
     #[test]
+    fn ttt_opens_scalar_json_and_binary_entries() -> Result<()> {
+        let path = PathBuf::from("tests/fixtures/m4-scalar.TTT");
+        let doc = Document::load(path.clone(), Default::default())?;
+        assert!(doc.has_inline_model_metadata());
+        assert_eq!(doc.json.as_ref().unwrap().row_count(), 1);
+        assert!(doc.can_open("mdcat-tensor:0"));
+        assert!(doc.can_open("mdcat-embedded:0"));
+        let scalar = doc.open_tensor(0, Default::default())?.tensor.unwrap();
+        assert!(scalar.data.shape.is_empty());
+        assert_eq!(scalar.data.value(0)?, "42");
+        let config = doc.open_embedded(0, Default::default())?;
+        assert_eq!(config.title.as_deref(), Some("config.json"));
+        assert_eq!(config.source, r#"{"ok":true}"#);
+        assert!(config.json.is_some() && !config.has_inline_model_metadata());
+        assert!(doc.open_embedded(1, Default::default()).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let binary = dir.path().join("binary.ttt");
+        let mut bytes = std::fs::read(path)?;
+        bytes[160] = 0xff;
+        std::fs::write(&binary, bytes)?;
+        let doc = Document::load(binary, Default::default())?;
+        let mut hex = doc.open_embedded(0, Default::default())?.hex.unwrap();
+        assert_eq!(hex.position(), "0x0 / 11 B");
+        assert!(hex.render(false, true)?.lines[1].to_string().starts_with("00000000  FF 22"));
+        Ok(())
+    }
+
+    #[test]
+    fn ttt_qx3_statistics_cover_the_whole_tensor() -> Result<()> {
+        use crate::tensor_stats::{Axis, Statistics, Target};
+        let doc = Document::load("tests/fixtures/m4-datatypes.ttt".into(), Default::default())?;
+        let tensor = doc.open_tensor(41, Default::default())?.tensor.unwrap();
+        assert_eq!(tensor.data.kind, "qx3_1_128");
+        let target = Target {
+            axis: Axis::Tensor { planes: 1 },
+            plane: 0,
+            quantized: false,
+            normalization: Default::default(),
+            rows: 2,
+            columns: 256,
+        };
+        let stats = Statistics::calculate(target, &tensor.data, &false.into())?.unwrap();
+        assert_eq!(stats.values.count, 512);
+        assert!(stats.values.minimum < -3.0 && stats.values.maximum > 3.0);
+        Ok(())
+    }
+
+    #[test]
     fn gguf_tensor_open_retains_resolved_model_path() {
         let (dir, path) = crate::tensor_view::tests::fixture();
         let launch = dir.path().join("repos/project");
@@ -1350,7 +1418,7 @@ mod tests {
         )
         .unwrap();
         assert!(doc.input.starts_with("| Tensor"));
-        assert!(doc.has_inline_gguf_metadata());
+        assert!(doc.has_inline_model_metadata());
         let json = doc.json.as_mut().unwrap();
         assert_eq!(json.row_count(), 1);
         assert!(json.toggle(0));

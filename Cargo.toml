@@ -51,6 +51,7 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.18", default-features = false, features = ["env-filter", "std", "fmt", "ansi"] }
 url = { workspace = true }
 terminal-colorsaurus = "1.0.3"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 memmap2 = "0.9.12"
 half = "2.7.1"
 parquet = { version = "57", default-features = false, features = ["snap", "zstd", "flate2-rust_backened", "brotli", "lz4", "json"] }

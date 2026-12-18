@@ -1,26 +1,41 @@
-//! Read GGUF metadata and tensor descriptors without loading tensor payloads.
+//! Read GGUF and m4 metadata and tensor descriptors without loading tensor payloads.
 use anyhow::{Context, Result};
 use std::{fs::File, path::Path, sync::Arc};
 
 use crate::grouped_integer;
+use header::Header;
 
 mod header;
 mod iq3_s;
+pub mod ttt;
 
-use header::Header;
+/// Whether this path selects a supported model container.
+pub fn matches(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("ttt"))
+}
 
 #[allow(unsafe_code)]
-fn open_model(path: &Path) -> Result<(Header, Arc<memmap2::Mmap>)> {
-    let file =
-        File::open(path).with_context(|| format!("Could not open GGUF file {}", path.display()))?;
+fn map_model(path: &Path) -> Result<Arc<memmap2::Mmap>> {
+    let file = File::open(path)
+        .with_context(|| format!("Could not open model file {}", path.display()))?;
     // As with tensor payloads, the file must remain unchanged while mapped.
-    let mapping = Arc::new(unsafe { memmap2::Mmap::map(&file) }.context("Failed to map GGUF")?);
+    Ok(Arc::new(
+        unsafe { memmap2::Mmap::map(&file) }.context("Failed to map model")?,
+    ))
+}
+
+fn open_model(path: &Path) -> Result<(Header, Arc<memmap2::Mmap>)> {
+    let mapping = map_model(path)?;
     let header = Header::read(&mapping).context("Failed to read GGUF")?;
     Ok((header, mapping))
 }
 
-/// Render GGUF metadata and tensor descriptors as Markdown.
+/// Render model metadata and tensor descriptors as Markdown.
 pub fn render(path: &Path) -> Result<String> {
+    if ttt::matches(path) {
+        return ttt::render(&map_model(path)?);
+    }
     let (model, _) = open_model(path)?;
     let mut out =
         String::from("| Tensor | Shape | Type | Size (bytes) |\n| --- | ---: | --- | ---: |\n");
@@ -411,7 +426,7 @@ mod tests {
             name: "test".into(),
             shape: vec![32],
             kind: "MXFP4".into(),
-            type_id: 39,
+            encoding: Encoding::Gguf(39),
             little: true,
             elements: 32,
         };
@@ -438,7 +453,7 @@ mod tests {
             );
         }
         data.offset = 32;
-        data.type_id = 8;
+        data.encoding = Encoding::Gguf(8);
         assert_eq!(data.quantized_field(0, 0).unwrap(), "16384");
         for j in 0..32 {
             assert_eq!(
@@ -448,7 +463,7 @@ mod tests {
             assert_eq!(data.value(j).unwrap(), ((j as i32 - 16) * 2).to_string());
         }
         data.offset = 72;
-        data.type_id = 27;
+        data.encoding = Encoding::Gguf(27);
         data.elements = 1;
         assert_eq!(data.value(0).unwrap(), i64::MAX.to_string());
         assert!(data.quantization().is_none());
@@ -463,19 +478,39 @@ pub struct TensorData {
     pub name: String,
     /// Dimensions in PyTorch order (last dimension is contiguous).
     pub shape: Vec<u64>,
-    /// GGML storage type name.
+    /// Storage type name.
     pub kind: String,
-    type_id: u32,
+    encoding: Encoding,
     little: bool,
     elements: u64,
 }
 
+#[derive(Clone, Copy)]
+enum Encoding {
+    Gguf(u32),
+    M4(u32), // GGML layout, m4 arithmetic
+    Native(ttt::Native),
+}
+impl Encoding {
+    fn ggml(self) -> Option<u32> {
+        match self {
+            Self::Gguf(id) | Self::M4(id) => Some(id),
+            Self::Native(_) => None,
+        }
+    }
+}
+
 enum TensorValue {
     Integer(i64),
+    Unsigned(u64),
     Float(f32),
     Float16(half::f16),
     BFloat16(half::bf16),
     Double(f64),
+}
+
+fn supports_values(kind: u32) -> bool {
+    matches!(kind, 0..=3 | 6..=9 | 13 | 14 | 20 | 21 | 23..=28 | 30 | 39 | 40)
 }
 
 impl TensorData {
@@ -487,7 +522,10 @@ impl TensorData {
 
     /// Return the exponent and mantissa field widths for supported scalar floats.
     pub fn float_field_widths(&self) -> Option<(usize, usize)> {
-        match self.type_id {
+        if let Encoding::Native(ttt::Native::Float8(m)) = self.encoding {
+            return Some((7 - usize::from(m), usize::from(m)));
+        }
+        match self.encoding.ggml()? {
             0 => Some((8, 23)),
             1 => Some((5, 10)),
             30 => Some((8, 7)),
@@ -495,13 +533,19 @@ impl TensorData {
         }
     }
 
-    /// Read a numeric value and the original storage bits for F32, F16, or BF16.
+    /// Read a numeric value and the original storage bits for floating-point formats with fixed fields.
     pub fn number_and_float_bits(&self, index: u64) -> Result<(f64, Option<u32>)> {
         Ok(match self.decode(index)? {
+            TensorValue::Unsigned(value) => (value as f64, None),
             TensorValue::Integer(value) => (value as f64, None),
             TensorValue::Float(value) => (
                 f64::from(value),
-                (self.type_id == 0).then_some(value.to_bits()),
+                match self.encoding {
+                    Encoding::Native(ttt::Native::Float8(_)) => {
+                        Some(u32::from(self.mapping[self.offset + index as usize]))
+                    }
+                    _ => (self.encoding.ggml() == Some(0)).then_some(value.to_bits()),
+                },
             ),
             TensorValue::Float16(value) => (value.to_f64(), Some(u32::from(value.to_bits()))),
             TensorValue::BFloat16(value) => (value.to_f64(), Some(u32::from(value.to_bits()))),
@@ -512,6 +556,7 @@ impl TensorData {
     /// Read a value, using six decimal places for floating-point tensor formats.
     pub fn formatted_value(&self, index: u64) -> Result<String> {
         Ok(match self.decode(index)? {
+            TensorValue::Unsigned(value) => value.to_string(),
             TensorValue::Integer(value) => value.to_string(),
             TensorValue::Float(value) => format!("{value:.6}"),
             TensorValue::Float16(value) => format!("{:.6}", value.to_f32()),
@@ -523,6 +568,7 @@ impl TensorData {
     /// Read a scalar or dequantize one value, preserving integer formatting.
     pub fn value(&self, index: u64) -> Result<String> {
         Ok(match self.decode(index)? {
+            TensorValue::Unsigned(value) => value.to_string(),
             TensorValue::Integer(value) => value.to_string(),
             TensorValue::Float(value) => value.to_string(),
             TensorValue::Float16(value) => value.to_f32().to_string(),
@@ -533,6 +579,9 @@ impl TensorData {
 
     /// Open a descriptor by its file-order index, checking its payload range.
     pub fn open(path: &Path, index: usize) -> Result<Self> {
+        if ttt::matches(path) {
+            return ttt::open(map_model(path)?, index);
+        }
         let (model, mapping) = open_model(path)?;
         let tensor = model
             .tensors
@@ -541,7 +590,7 @@ impl TensorData {
         let (kind, block, bytes) = tensor_format(tensor.kind)
             .with_context(|| format!("Unknown GGUF tensor type: {}", tensor.kind))?;
         anyhow::ensure!(
-            matches!(tensor.kind, 0..=3 | 6..=9 | 13 | 14 | 20 | 21 | 23..=28 | 30 | 39 | 40),
+            supports_values(tensor.kind),
             "Value exploration is not yet supported for {kind}"
         );
         let size = tensor_size(block, bytes, &tensor.shape)?;
@@ -563,7 +612,7 @@ impl TensorData {
             name: tensor.name.clone(),
             shape: tensor.shape.iter().rev().copied().collect(),
             kind: kind.to_owned(),
-            type_id: tensor.kind,
+            encoding: Encoding::Gguf(tensor.kind),
             little: model.little,
             elements,
         })
@@ -571,7 +620,11 @@ impl TensorData {
 
     fn decode(&self, index: u64) -> Result<TensorValue> {
         anyhow::ensure!(index < self.elements, "Tensor index out of range");
-        let (_, block, size) = tensor_format(self.type_id).context("Unsupported tensor type")?;
+        if let Encoding::Native(native) = self.encoding {
+            return Ok(native.decode(&self.mapping[self.offset..], index as usize));
+        }
+        let type_id = self.encoding.ggml().context("Unsupported encoding")?;
+        let (_, block, size) = tensor_format(type_id).context("Unsupported tensor type")?;
         let start = self.offset + usize::try_from((index / block) * size)?;
         let b = self
             .mapping
@@ -603,7 +656,16 @@ impl TensorData {
         };
         let half_at = |offset| half::f16::from_bits(u16_at(offset)).to_f32();
         let j = (index % block) as usize;
-        let value = match self.type_id {
+        // m4 rounds the group scale (and offset) to f16 before the f32 product.
+        let group_scale = |v: f32| {
+            if matches!(self.encoding, Encoding::M4(_)) {
+                half::f16::from_f32(v).to_f32()
+            } else {
+                v
+            }
+        };
+        let value = match type_id {
+            10..=12 | 16..=19 | 22 | 29 => ttt::packed::decode(type_id, b, j),
             0 => f32::from_bits(u32_at(0)),
             1 => return Ok(TensorValue::Float16(half::f16::from_bits(u16_at(0)))),
             30 => return Ok(TensorValue::BFloat16(half::bf16::from_bits(u16_at(0)))),
@@ -615,25 +677,25 @@ impl TensorData {
             8 => half_at(0) * (b[2 + j] as i8) as f32,
             9 => half_at(0) * (b[4 + j] as i8) as f32,
             2 | 3 | 6 | 7 => {
-                let packed = match self.type_id {
+                let packed = match type_id {
                     2 => 2,
                     3 => 4,
                     6 => 6,
                     _ => 8,
                 };
                 let nibble = split_nibble_code(&b[packed..], j);
-                let q = if self.type_id == 6 || self.type_id == 7 {
+                let q = if type_id == 6 || type_id == 7 {
                     let high = u32_at(packed - 4);
                     nibble | (((high >> j) & 1) as u8) << 4
                 } else {
                     nibble
                 };
-                let minimum = if self.type_id == 3 || self.type_id == 7 {
+                let minimum = if type_id == 3 || type_id == 7 {
                     half_at(2)
                 } else {
                     0.0
                 };
-                let bias = match self.type_id {
+                let bias = match type_id {
                     2 => 8,
                     6 => 16,
                     _ => 0,
@@ -642,24 +704,24 @@ impl TensorData {
             }
             13 => {
                 let (scale, offset) = q5_k_scale_offset(b, j / 32);
-                (half_at(0) * f32::from(scale)) * f32::from(q5_k_code(b, j))
-                    - half_at(2) * f32::from(offset)
+                group_scale(half_at(0) * f32::from(scale)) * f32::from(q5_k_code(b, j))
+                    - group_scale(half_at(2) * f32::from(offset))
             }
             14 => {
                 let scale = q6_k_subscale(b, j / 16);
                 let code = i16::from(q6_k_code(b, j)) - 32;
-                (half_at(Q6_K_SCALE_OFFSET) * f32::from(scale)) * f32::from(code)
+                group_scale(half_at(Q6_K_SCALE_OFFSET) * f32::from(scale)) * f32::from(code)
             }
             20 => half_at(0) * IQ4_NL_VALUES[usize::from(split_nibble_code(&b[2..], j))],
             21 => {
                 let scale = 1 + 2 * iq3_s::subscale(b, j / 32);
-                (half_at(0) * f32::from(scale)) * f32::from(iq3_s::code(b, j))
+                group_scale(half_at(0) * f32::from(scale)) * f32::from(iq3_s::code(b, j))
             }
             23 => {
                 let group = j / 32;
                 let scale = iq4_xs_subscale(b, u16_at(2), group) as i32 - 32;
                 let code = split_nibble_code(&b[8 + group * 16..], j % 32);
-                (half_at(0) * scale as f32) * IQ4_NL_VALUES[usize::from(code)]
+                group_scale(half_at(0) * scale as f32) * IQ4_NL_VALUES[usize::from(code)]
             }
             39 => {
                 // GGML's E2M1 table is doubled; the E8M0 scale is halved.
@@ -692,9 +754,10 @@ pub struct Quantization {
 }
 
 impl TensorData {
-    /// Return the encoded block layout, or `None` for directly stored scalars.
+    /// Return the block layout when a raw-code view is available.
     pub fn quantization(&self) -> Option<Quantization> {
-        let metadata: &'static [&'static str] = match self.type_id {
+        let type_id = self.encoding.ggml()?;
+        let metadata: &'static [&'static str] = match type_id {
             2 | 6 | 8 | 20 | 39 => &["Scale"],
             3 | 7 => &["Scale", "Min"],
             9 => &["Scale", "Sum"],
@@ -752,7 +815,7 @@ impl TensorData {
             _ => return None,
         };
         Some(Quantization {
-            block_len: tensor_format(self.type_id)?.1 as usize,
+            block_len: tensor_format(type_id)?.1 as usize,
             metadata,
         })
     }
@@ -778,14 +841,15 @@ impl TensorData {
             field < layout.metadata.len() + layout.block_len,
             "Block field out of range"
         );
-        let (_, _, size) = tensor_format(self.type_id).context("Unsupported tensor type")?;
+        let type_id = self.encoding.ggml().context("Unsupported encoding")?;
+        let (_, _, size) = tensor_format(type_id).context("Unsupported tensor type")?;
         let size = usize::try_from(size)?;
         let start = self.offset + usize::try_from(block)? * size;
         let b = self
             .mapping
             .get(start..start + size)
             .context("Truncated quantization block")?;
-        if self.type_id == 40 {
+        if type_id == 40 {
             return Ok(f64::from(if field < layout.metadata.len() {
                 b[field]
             } else {
@@ -800,7 +864,7 @@ impl TensorData {
                 u16::from_be_bytes(a)
             }
         };
-        if self.type_id == 13 {
+        if type_id == 13 {
             return Ok(match field {
                 0 | 1 => f64::from(u16_at(field * 2)),
                 2..=9 => f64::from(q5_k_scale_offset(b, field - 2).0),
@@ -808,21 +872,21 @@ impl TensorData {
                 _ => f64::from(q5_k_code(b, field - layout.metadata.len())),
             });
         }
-        if self.type_id == 14 {
+        if type_id == 14 {
             return Ok(match field {
                 0 => f64::from(u16_at(Q6_K_SCALE_OFFSET)),
                 1..=16 => f64::from(q6_k_subscale(b, field - 1)),
                 _ => f64::from(q6_k_code(b, field - layout.metadata.len())),
             });
         }
-        if self.type_id == 21 {
+        if type_id == 21 {
             return Ok(match field {
                 0 => f64::from(u16_at(0)),
                 1..=8 => f64::from(iq3_s::subscale(b, field - 1)),
                 _ => f64::from(iq3_s::code(b, field - layout.metadata.len())),
             });
         }
-        if self.type_id == 23 {
+        if type_id == 23 {
             return Ok(if field == 0 {
                 f64::from(u16_at(0))
             } else if field < layout.metadata.len() {
@@ -833,18 +897,18 @@ impl TensorData {
             });
         }
         if field < layout.metadata.len() {
-            return Ok(if self.type_id == 39 {
+            return Ok(if type_id == 39 {
                 f64::from(b[0])
             } else {
                 f64::from(u16_at(field * 2))
             });
         }
         let j = field - layout.metadata.len();
-        if self.type_id == 8 || self.type_id == 9 {
-            let offset = if self.type_id == 8 { 2 } else { 4 };
+        if type_id == 8 || type_id == 9 {
+            let offset = if type_id == 8 { 2 } else { 4 };
             return Ok(f64::from(b[offset + j] as i8));
         }
-        let packed = match self.type_id {
+        let packed = match type_id {
             2 | 20 => 2,
             3 => 4,
             6 => 6,
@@ -853,7 +917,7 @@ impl TensorData {
             _ => unreachable!(),
         };
         let mut q = split_nibble_code(&b[packed..], j);
-        if self.type_id == 6 || self.type_id == 7 {
+        if type_id == 6 || type_id == 7 {
             let a: [u8; 4] = b[packed - 4..packed].try_into().unwrap();
             let high = if self.little {
                 u32::from_le_bytes(a)

@@ -29,6 +29,18 @@ Each 30 ms step scrolls 1 line for up to 99 selected rows, 2 lines for 100–512
 selected rows, and 4 lines for more than 512 selected rows.
 Images appear as text fallbacks in this mode.
 
+Use `mdcat model.ttt` or `mdcat model.gguf` to open the tensor explorer. Expand
+the metadata above the table to see the file header. Select a
+tensor to browse values and hover over headers for statistics. Use `[` and `]`
+to change slices, `n` to normalize values, and `q` to go back. Where supported,
+`g` toggles the stored quantization codes.
+
+The m4 reader supports all 45 datatypes in `m4tensor` version 3, including QX2
+and QX3. The header includes axis names, offsets, byte counts and hashes.
+The reader checks the header ID and byte ranges without scanning payloads
+or verifying individual entry hashes. Select an embedded file to view its text
+or JSON. Binary entries and entries over 32 MiB open in the hex viewer.
+
 Files containing binary control bytes or invalid UTF-8 open in a read-only hex viewer
 when no specialized reader can display them. The filename extension does not determine
 whether a file is binary. Redirected output produces a hex dump with printable ASCII.
