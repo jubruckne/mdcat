@@ -342,6 +342,7 @@ where
 }
 
 const PROSE_MARKER: &str = "777;mdcat-prose";
+const PROSE_END_MARKER: &str = "777;mdcat-prose-end";
 const CODE_BLOCK_MARKER: &str = "777;mdcat-code-block";
 
 fn push_tty_with_block_markers<'e>(
@@ -373,6 +374,7 @@ fn push_tty_with_block_markers<'e>(
         settings.terminal_size.columns,
     );
     let mut spacing = list_spacing::ListSpacing::default();
+    let mut prose_open = false;
     let mut output = Vec::new();
     let StateAndData(final_state, final_data) = events.try_fold(
         StateAndData(State::default(), StateData::default()),
@@ -383,6 +385,18 @@ fn push_tty_with_block_markers<'e>(
                 settings
             };
             output.clear();
+            // Close before the renderer adds trailing spacing. A tight list item
+            // can go straight from inline text to a nested block.
+            if prose_open && matches!(
+                &event,
+                Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item)
+                    | Event::Start(Tag::List(_) | Tag::Paragraph | Tag::Heading { .. }
+                        | Tag::BlockQuote(_) | Tag::CodeBlock(_) | Tag::Table(_) | Tag::HtmlBlock)
+                    | Event::Rule
+            ) {
+                write!(output, "\x1b]{PROSE_END_MARKER}\x1b\\")?;
+                prose_open = false;
+            }
             let spacing_event = event.clone();
             let result = write_event(
                 &mut output,
@@ -404,6 +418,7 @@ fn push_tty_with_block_markers<'e>(
                 &spacing_event,
                 Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::Item | Tag::HtmlBlock)
             ) {
+                prose_open = !matches!(spacing_event, Event::Start(Tag::HtmlBlock));
                 write!(output, "\x1b]{PROSE_MARKER}\x1b\\")?;
             }
             spacing.write_event(writer, event_settings, &spacing_event, &output)?;

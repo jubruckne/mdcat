@@ -99,6 +99,9 @@ pub struct DirectoryView {
 
 #[derive(Clone, Copy)]
 struct Marker {
+    detected: std::time::Instant,
+    caption_age: std::time::Duration,
+    caption_visible: bool,
     age: std::time::Duration,
     updated: std::time::Instant,
     visible: bool,
@@ -107,6 +110,9 @@ struct Marker {
 impl Marker {
     fn new(now: std::time::Instant) -> Self {
         Self {
+            detected: now,
+            caption_age: std::time::Duration::ZERO,
+            caption_visible: false,
             age: std::time::Duration::ZERO,
             updated: now,
             visible: false,
@@ -115,6 +121,7 @@ impl Marker {
     }
     fn update(&mut self, now: std::time::Instant) {
         let elapsed = now.saturating_duration_since(self.updated);
+        self.caption_age += if self.caption_visible { elapsed } else { elapsed / 4 };
         self.age += if !self.visible {
             elapsed / 4
         } else if self.selected {
@@ -128,6 +135,15 @@ impl Marker {
 
 fn marker_stage(age: std::time::Duration) -> u8 {
     (age.as_secs() / 20).min(3) as u8
+}
+
+fn marker_symbol(age: std::time::Duration) -> Option<&'static str> {
+    match marker_stage(age) {
+        0 => Some("⦁"),
+        1 => Some("•"),
+        2 => Some("·"),
+        _ => None,
+    }
 }
 
 fn path_bytes(bytes: &[u8]) -> PathBuf {
@@ -250,11 +266,15 @@ impl DirectoryView {
         })
     }
     pub fn set_marker_focus(&mut self, focused: bool) {
-        let now = std::time::Instant::now();
+        self.set_marker_focus_at(focused, std::time::Instant::now());
+    }
+
+    fn set_marker_focus_at(&mut self, focused: bool, now: std::time::Instant) {
         self.marker_focused = focused;
         for cell in self.recent.values() {
             let mut marker = cell.get();
             marker.update(now);
+            marker.caption_visible = false;
             if !focused {
                 marker.visible = false;
                 marker.selected = false;
@@ -267,9 +287,38 @@ impl DirectoryView {
         self.pending_refresh = None;
         self.last_poll = std::time::Instant::now() - std::time::Duration::from_secs(2);
     }
-    pub fn has_recent_updates(&self) -> bool {
-        !self.recent.is_empty()
+    pub fn caption_marker(
+        &self,
+        foreground: &Path,
+        opened: std::time::Instant,
+        visible: bool,
+        now: std::time::Instant,
+    ) -> Option<&'static str> {
+        // The caption and its covered directory rows can have different visibility.
+        self.recent
+            .iter()
+            .filter_map(|(path, cell)| {
+                let mut marker = cell.get();
+                let shown = visible && path != foreground && marker.detected > opened;
+                if shown != marker.caption_visible {
+                    marker.update(now);
+                    marker.caption_visible = shown;
+                    cell.set(marker);
+                }
+                shown.then_some(marker.caption_age)
+            })
+            .min()
+            .and_then(marker_symbol)
     }
+    // Called after caption_marker has applied the current foreground and visibility.
+    pub fn caption_files(&self) -> impl Iterator<Item = &Path> {
+        self.recent.iter().filter_map(|(path, cell)| {
+            let marker = cell.get();
+            (marker.caption_visible && marker_symbol(marker.caption_age).is_some())
+                .then(|| path.strip_prefix(&self.directory).unwrap_or(path))
+        })
+    }
+
     pub fn poll_refresh(&mut self) -> Result<bool> {
         let expired = self.expire_markers(std::time::Instant::now());
         if self.marker_focused && self.grep_query.is_some() {
@@ -426,7 +475,9 @@ impl DirectoryView {
         self.recent.retain(|_, cell| {
             let mut marker = cell.get();
             let before = marker_stage(marker.age);
+            let caption_before = marker_stage(marker.caption_age);
             marker.update(now);
+            changed |= marker.caption_visible && caption_before != marker_stage(marker.caption_age);
             let after = marker_stage(marker.age);
             changed |= before != after;
             cell.set(marker);
@@ -1535,12 +1586,9 @@ impl DirectoryView {
             return;
         }
         for (row, entry) in self.entries.iter().skip(start).take(height).enumerate() {
-            if let Some(cell) = self.recent.get(&entry.path) {
-                let symbol = match marker_stage(cell.get().age) {
-                    0 => "⦁",
-                    1 => "•",
-                    _ => "·",
-                };
+            if let Some(symbol) = self.recent.get(&entry.path)
+                .and_then(|cell| marker_symbol(cell.get().age))
+            {
                 frame.buffer_mut()[(area.x + 1, area.y + 1 + row as u16)]
                     .set_symbol(symbol)
                     .set_style(if no_colour {
@@ -2196,6 +2244,68 @@ mod tests {
     }
 
     #[test]
+    fn caption_only_marks_other_files_updated_since_open() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let mut view = DirectoryView::load(dir.path()).unwrap();
+        let foreground = view.directory.join("example.txt");
+        let other = view.directory.join("other.txt");
+        std::fs::write(&other, "before open").unwrap();
+        assert!(background_refresh(&mut view));
+
+        let opened = std::time::Instant::now();
+        view.set_marker_focus(false);
+        std::fs::write(&foreground, "foreground edit").unwrap();
+        assert!(background_refresh(&mut view));
+        assert!(view.recent.contains_key(&other));
+        assert!(view.recent.contains_key(&foreground));
+        assert_eq!(view.caption_marker(&foreground, opened, true, std::time::Instant::now()), None);
+
+        std::fs::write(&other, "new edit after open").unwrap();
+        assert!(background_refresh(&mut view));
+        let detected = view.recent[&other].get().detected;
+        assert_eq!(view.caption_marker(&foreground, detected, true, detected), None);
+        assert!(view.caption_files().next().is_none());
+        for (seconds, expected) in [(0, Some("⦁")), (20, Some("•")), (40, Some("·")), (60, None)] {
+            let now = detected + std::time::Duration::from_secs(seconds);
+            if seconds > 0 {
+                assert!(view.expire_markers(now));
+            }
+            assert_eq!(view.caption_marker(&foreground, opened, true, now), expected);
+            let files = view.caption_files().collect::<Vec<_>>();
+            if expected.is_some() {
+                assert_eq!(files, [Path::new("other.txt")]);
+            } else {
+                assert!(files.is_empty());
+            }
+        }
+        assert!(view.recent.contains_key(&other));
+    }
+
+    #[test]
+    fn caption_slows_while_hidden_and_resumes_when_visible() {
+        use std::time::{Duration, Instant};
+        let (dir, _) = crate::git_links::tests::repository();
+        let mut view = DirectoryView::load(dir.path()).unwrap();
+        view.set_marker_focus(false);
+        let foreground = view.directory.join("example.txt");
+        let opened = Instant::now();
+        let at = |seconds: u64| opened + Duration::from_secs(seconds + 1);
+        view.recent.insert(view.directory.join("other.txt"), Cell::new(Marker::new(at(0))));
+        let draw = |view: &mut DirectoryView, seconds, visible| {
+            view.expire_markers(at(seconds));
+            view.caption_marker(&foreground, opened, visible, at(seconds))
+        };
+        assert_eq!(draw(&mut view, 0, true), Some("⦁"));
+        assert_eq!(draw(&mut view, 10, false), None);
+        assert_eq!(draw(&mut view, 46, true), Some("⦁")); // 10 + 36 / 4 = 19
+        assert_eq!(draw(&mut view, 47, true), Some("•"));
+        // Focus loss hides the caption without another draw until focus returns.
+        view.set_marker_focus_at(false, at(67));
+        assert_eq!(draw(&mut view, 146, true), Some("·"));
+        assert_eq!(draw(&mut view, 147, true), None);
+    }
+
+    #[test]
     fn covered_directory_marks_updates_and_catches_up_on_return() {
         let (dir, _) = crate::git_links::tests::repository();
         let root = dir.path();
@@ -2207,7 +2317,7 @@ mod tests {
 
         std::fs::write(&edited, "edited while covered\n").unwrap();
         assert!(background_refresh(&mut view));
-        assert!(view.has_recent_updates());
+        assert!(view.recent.contains_key(&edited));
         assert!(!view.recent[&edited].get().visible);
         assert!(
             view.patch.is_empty(),

@@ -183,26 +183,27 @@ fn scroll_document(
     }
 }
 
+// Save each document's opening time so going back restores its caption cutoff.
+type HistoryEntry = (crate::navigation::Document, usize, Option<String>, std::time::Instant);
+
 fn refresh_directories_on_focus(
     document: &mut crate::navigation::Document,
-    history: &mut [(crate::navigation::Document, usize, Option<String>)],
+    history: &mut [HistoryEntry],
 ) {
     if let Some(view) = document.directory_view.as_mut() {
         view.set_marker_focus(true);
         view.refresh_on_focus();
     }
-    for (parent, _, _) in history {
+    for (parent, ..) in history {
         if let Some(view) = parent.directory_view.as_mut() {
             view.refresh_on_focus();
         }
     }
 }
 
-fn poll_parent_directories(
-    history: &mut [(crate::navigation::Document, usize, Option<String>)],
-) -> bool {
+fn poll_parent_directories(history: &mut [HistoryEntry]) -> bool {
     let mut changed = false;
-    for (parent, _, _) in history {
+    for (parent, ..) in history {
         if let Some(view) = parent.directory_view.as_mut() {
             match view.poll_refresh() {
                 Ok(updated) => changed |= updated,
@@ -215,12 +216,10 @@ fn poll_parent_directories(
     changed
 }
 
-fn parent_directory_timeout(
-    history: &[(crate::navigation::Document, usize, Option<String>)],
-) -> std::time::Duration {
+fn parent_directory_timeout(history: &[HistoryEntry]) -> std::time::Duration {
     history
         .iter()
-        .filter_map(|(parent, _, _)| parent.directory_view.as_ref())
+        .filter_map(|(parent, ..)| parent.directory_view.as_ref())
         .map(crate::directory_view::DirectoryView::poll_timeout)
         .min()
         .unwrap_or(std::time::Duration::MAX)
@@ -362,7 +361,8 @@ pub fn run(
         let mut hover_revision = 0u64;
         let mut link_picker: Option<LinkPicker> = None;
         let mut titles = Vec::new();
-        let mut history: Vec<(crate::navigation::Document, usize, Option<String>)> = Vec::new();
+        let mut history: Vec<HistoryEntry> = Vec::new();
+        let mut opened_at = std::time::Instant::now();
         let mut status = String::new();
         let mut zero_match_notice: Option<(std::time::Instant, String)> = None;
         let mut pending_anchor = initial_line.map(|line| (format!("L{line}"), true));
@@ -530,7 +530,7 @@ pub fn run(
             if rendered_width.is_none() {
                 let documents = history
                     .iter()
-                    .map(|(parent, _, _)| parent)
+                    .map(|(parent, ..)| parent)
                     .chain(std::iter::once(&document));
                 let paths = documents
                     .clone()
@@ -1085,21 +1085,29 @@ pub fn run(
                 .map_or((scroll, max_scroll, height), |hex| hex.scrollbar());
             let mut change_arrows = false;
             terminal.draw(|frame| {
+                let mut caption_hover = None;
                 // Each fixed child covers its parent's body, leaving its title bar visible.
-                for (index, (parent, position, _)) in history.iter().skip(first_parent).enumerate() {
+                for (depth, (parent, position, ..)) in history.iter().enumerate() {
+                    let title = &titles[depth];
+                    let symbol = parent.directory_view.as_ref().and_then(|view| {
+                        let visible = depth >= first_parent
+                            && Line::raw(title.as_str()).width() + 6 < usize::from(bounds.width);
+                        view.caption_marker(&document.path, opened_at, visible, now)
+                    });
+                    let Some(index) = depth.checked_sub(first_parent) else { continue };
                     let parent_area = ratatui::layout::Rect::new(
                         bounds.x,
                         bounds.y + index as u16,
                         bounds.width,
                         bounds.height - index as u16,
                     );
-                    let title = &titles[first_parent + index];
                     let mut block = document_block(title, *position + 1, 0, no_colour, false);
-                    if parent.directory_view.as_ref().is_some_and(|view| view.has_recent_updates())
-                        && Line::raw(title.as_str()).width() + 6 < usize::from(parent_area.width)
-                    {
+                    if let Some(symbol) = symbol {
                         let style = if no_colour { Style::default() } else { Style::default().fg(Color::Yellow) };
-                        block = block.title_top(Line::styled(" ⦁ ", style).right_aligned());
+                        block = block.title_top(Line::styled(format!(" {symbol} "), style).right_aligned());
+                        if hover_allowed && mouse_position == Some(caption_dot_position(parent_area)) {
+                            caption_hover = parent.directory_view.as_ref().map(|view| (parent_area, view));
+                        }
                     }
                     frame.render_widget(block, parent_area);
                 }
@@ -1422,6 +1430,9 @@ pub fn run(
                             crate::table_chart::highlight_row_chart_headers(frame, area, table_body_area, table_body_scroll, table_pin, &text, &table_bounds, &table_rows, chart_area, chart_scroll, mouse, no_colour);
                         }
                     }
+                }
+                if let Some((parent, view)) = caption_hover {
+                    draw_caption_files(frame, parent, view.caption_files(), no_colour);
                 }
                 if search.open {
                     search.draw_popup(frame, bounds, document.lines(&text), no_colour, settings.theme.is_dark);
@@ -1820,6 +1831,11 @@ pub fn run(
                     if let Some(view) = document.directory_view.as_mut() {
                         view.set_marker_focus(false);
                     }
+                    for (parent, ..) in &mut history {
+                        if let Some(view) = parent.directory_view.as_mut() {
+                            view.set_marker_focus(false);
+                        }
+                    }
                     focused = false;
                 }
                 Event::FocusGained => {
@@ -2170,7 +2186,7 @@ pub fn run(
                     if let Some(path) = counterpart(&document.path) {
                         if history
                             .last()
-                            .is_some_and(|(previous, _, _)| previous.path == path)
+                            .is_some_and(|(previous, ..)| previous.path == path)
                         {
                             go_back = true;
                         } else {
@@ -2980,7 +2996,10 @@ pub fn run(
                     .original_view
                     .take()
                     .map(|(doc, position, selection)| (*doc, position, selection))
-                    .or_else(|| history.pop());
+                    .or_else(|| history.pop().map(|(doc, position, selection, opened)| {
+                        opened_at = opened;
+                        (doc, position, selection)
+                    }));
                 if let Some((previous, position, selection)) = previous {
                     grep_input = None;
                     grep_snapshot = None;
@@ -3153,7 +3172,8 @@ pub fn run(
                         document.suspended_source = highlights.suspend(&mut text, &mut links);
                         let previous = std::mem::replace(&mut document, next);
                         let previous_selection = selected.take();
-                        history.push((previous, scroll, previous_selection));
+                        history.push((previous, scroll, previous_selection, opened_at));
+                        opened_at = std::time::Instant::now();
                         scroll = 0;
                         pending_anchor = anchor.map(|anchor| (anchor, find_query.is_none()));
                         highlighted_source_line = None;
@@ -5265,7 +5285,7 @@ fn draw_file_changes(
     let styles = if colour {
         change_marker_styles(dark)
     } else {
-        [Style::default(); 3]
+        [Style::default(); 2]
     };
     let end = scroll + usize::from(area.height.saturating_sub(2));
     let buffer = frame.buffer_mut();
@@ -5336,15 +5356,14 @@ fn draw_scrollbar_markers(
     }
 }
 
-fn change_marker_styles(dark: bool) -> [Style; 3] {
-    let (oldest, middle) = if dark {
-        (Color::Rgb(105, 130, 73), Color::Rgb(146, 171, 100))
+fn change_marker_styles(dark: bool) -> [Style; 2] {
+    let older = if dark {
+        Color::Rgb(105, 130, 73)
     } else {
-        (Color::Rgb(61, 77, 55), Color::Rgb(54, 91, 47))
+        Color::Rgb(61, 77, 55)
     };
     [
-        Style::default().fg(oldest),
-        Style::default().fg(middle),
+        Style::default().fg(older),
         Style {
             fg: crate::diff_view::after_style(dark).fg,
             ..Style::default()
@@ -5905,7 +5924,7 @@ fn render_document_with_selection_metadata(
     let code_markers = source_rows.is_some().then_some(&mut code_rows);
     let prose_markers = source_rows.is_some().then_some(&mut prose_rows);
     let (mut text, mut links, mut tables, mut rows) = if options.emoji {
-        pulldown_cmark_mdcat::ratatui::push_linked_text_with_block_rows(
+        pulldown_cmark_mdcat::ratatui::push_linked_text_with_block_ranges(
             settings,
             &document.environment,
             resources,
@@ -5915,7 +5934,7 @@ fn render_document_with_selection_metadata(
             prose_markers,
         )?
     } else {
-        pulldown_cmark_mdcat::ratatui::push_linked_text_with_block_rows(
+        pulldown_cmark_mdcat::ratatui::push_linked_text_with_block_ranges(
             settings,
             &document.environment,
             resources,
@@ -6426,6 +6445,69 @@ fn document_block_with_position(
         .padding(Padding::new(1, 1, 0, 0))
         .title(format!(" {title} "))
         .title_bottom(Line::raw(format!(" {position} ──")).right_aligned())
+}
+
+fn caption_dot_position(parent: ratatui::layout::Rect) -> (u16, u16) {
+    // The right-aligned title ends with a space and the border corner.
+    (parent.right().saturating_sub(3), parent.y)
+}
+
+fn draw_caption_files<'a>(
+    frame: &mut ratatui::Frame<'_>,
+    parent: ratatui::layout::Rect,
+    files: impl Iterator<Item = &'a std::path::Path>,
+    no_colour: bool,
+) {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let rows = usize::from(parent.height.saturating_sub(3));
+    let columns = usize::from(parent.width.saturating_sub(4));
+    if rows == 0 || columns == 0 {
+        return;
+    }
+    let mut lines = Vec::new();
+    let mut count = 0;
+    for path in files {
+        count += 1;
+        if lines.len() == rows {
+            continue;
+        }
+        let mut name = path.to_string_lossy().replace(char::is_control, "�");
+        if name.width() > columns {
+            // Keep the filename visible when a nested path is too long.
+            let mut start = name.len();
+            let mut width = 1;
+            for (index, grapheme) in name.grapheme_indices(true).rev() {
+                width += grapheme.width();
+                if width > columns {
+                    break;
+                }
+                start = index;
+            }
+            name = format!("…{}", &name[start..]);
+        }
+        lines.push(Line::raw(name));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    if count > rows && rows > 1 {
+        lines[rows - 1] = Line::raw(format!("… {} more", count - rows + 1));
+    }
+    let title = if parent.width >= 24 {
+        format!(" Changed files ({count}) ")
+    } else {
+        format!(" {count} files ")
+    };
+    let text = Text::from(lines);
+    let width = (text.width() + 4).max(title.width() + 2).min(parent.width.into()) as u16;
+    let rect = ratatui::layout::Rect::new(
+        parent.right() - width, parent.y + 1, width, text.height() as u16 + 2,
+    );
+    let block = popup_block(no_colour).title(title).padding(Padding::horizontal(1));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(text).block(block), rect);
 }
 
 fn popup_block<'a>(no_colour: bool) -> Block<'a> {
@@ -6979,6 +7061,44 @@ mod tests {
     }
 
     #[test]
+    fn caption_hover_matches_dot_cells_and_shows_relative_paths() {
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+        use std::path::Path;
+        let mut terminal = Terminal::new(TestBackend::new(50, 10)).unwrap();
+        let parent = Rect::new(2, 1, 44, 9);
+        for symbol in ["⦁", "•", "·"] {
+            terminal.draw(|frame| {
+                let block = document_block("./", 1, 0, true, false)
+                    .title_top(Line::raw(format!(" {symbol} ")).right_aligned());
+                frame.render_widget(block, parent);
+                draw_caption_files(frame, parent, [Path::new("src/a.rs"), Path::new("b.md")].into_iter(), true);
+            }).unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[caption_dot_position(parent)].symbol(), symbol);
+            let row = |y| (0..50).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+            assert!(row(2).contains("Changed files (2)"));
+            assert!(row(3).contains("src/a.rs"));
+            assert!(row(4).contains("b.md"));
+        }
+    }
+
+    #[test]
+    fn caption_tooltip_preserves_path_ends_and_counts_overflow() {
+        use ratatui::{backend::TestBackend, Terminal};
+        use std::path::Path;
+        let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+        let paths = ["nested/directory/資料.md", "b", "c"];
+        terminal.draw(|frame| {
+            draw_caption_files(frame, frame.area(), paths.iter().map(Path::new), false);
+        }).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..20).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        assert!(row(2).contains("…"));
+        assert!(row(2).contains(".md"));
+        assert!(row(3).contains("… 2 more"));
+    }
+
+    #[test]
     fn change_arrows_match_title_cells_and_fit_narrow_windows() {
         use ratatui::{backend::TestBackend, layout::Rect, Terminal};
         let mut changes = crate::file_changes::Changes::default();
@@ -7081,7 +7201,7 @@ mod tests {
         )
         .unwrap();
         let markers =
-            crate::file_changes::MarkerRanges([vec![2..4], vec![19..20], vec![1..2, 17..18]]);
+            crate::file_changes::MarkerRanges([vec![2..4, 19..20], vec![1..2, 17..18]]);
         let mut nav = ChangeNavigation::new(&markers, &document, &Vec::new(), &[], 20);
         assert_eq!(nav.targets, [1, 17, 19]);
         let mut scroll = 0;
@@ -7112,7 +7232,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
         let area = Rect::new(2, 1, 16, 5);
         let syntax = Style::default().fg(Color::Blue).bg(Color::Yellow);
-        let markers = crate::file_changes::MarkerRanges([vec![0..2], vec![], vec![3..5, 6..9]]);
+        let markers = crate::file_changes::MarkerRanges([vec![0..2], vec![3..5, 6..9]]);
         for (colour, dark) in [(true, true), (true, false), (false, true)] {
             terminal
                 .draw(|frame| {
@@ -7125,7 +7245,7 @@ mod tests {
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            for (y, shade) in [(2, 0), (4, 2)] {
+            for (y, shade) in [(2, 0), (4, 1)] {
                 assert_eq!(buffer[(2, y)].symbol(), "│");
                 assert_eq!(buffer[(3, y)].symbol(), "▌");
                 assert_eq!(
@@ -7166,8 +7286,7 @@ mod tests {
                     120_001,
                     Some(&crate::file_changes::MarkerRanges([
                         vec![0..1, 41_000..41_001],
-                        vec![40_000..60_001],
-                        vec![120_000..120_001],
+                        vec![40_000..60_001, 120_000..120_001],
                     ])),
                     &[(20_001, 3, 5), (41_000, 2, 4)],
                     true,
@@ -7178,7 +7297,7 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         let styles = change_marker_styles(true);
-        for (y, shade) in [(1, 0), (4, 1), (6, 2)] {
+        for (y, shade) in [(1, 0), (4, 1), (6, 1)] {
             assert_eq!(buffer[(track.x, y)].symbol(), "▌");
             assert_eq!(buffer[(track.x, y)].fg, styles[shade].fg.unwrap());
         }
@@ -7826,6 +7945,64 @@ mod tests {
             let target = crate::file_changes::project(&[line..line + 1], rows.clone());
             assert_eq!(target.len(), 1);
             assert!(text.lines[target[0].start].to_string().contains(label));
+        }
+    }
+
+    #[test]
+    fn markdown_changes_cover_wrapped_prose_without_spilling_into_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = mdcat::RenderOptions::default();
+        let document = crate::navigation::Document::from_source(
+            dir.path().join("wrap.md"),
+            concat!(
+                "First paragraph with **bold words** and enough text to wrap across several screen rows.\n\n",
+                "Next paragraph.\n\n",
+                "- A long list item with words that wrap onto several rows.\n",
+                "  - Nested item\n",
+            ).into(),
+            options,
+        ).unwrap();
+        let syntax = two_face::syntax::extra_newlines();
+        for columns in [22, 120] {
+            let settings = Settings {
+                terminal_capabilities: pulldown_cmark_mdcat::TerminalProgram::Ansi.capabilities(),
+                terminal_size: pulldown_cmark_mdcat::TerminalSize {
+                    columns,
+                    ..Default::default()
+                },
+                syntax_set: &syntax,
+                theme: Default::default(),
+                syntax_theme: None,
+            };
+            let mut rows = Vec::new();
+            let (text, _) = render_document_with_selection_metadata(
+                &document,
+                &document.input,
+                &settings,
+                &pulldown_cmark_mdcat::resources::NoopResourceHandler,
+                options,
+                columns,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &Default::default(),
+                Some(&mut rows),
+                None,
+            )
+            .unwrap();
+            let find = |word: &str| {
+                text.lines
+                    .iter()
+                    .position(|line| line.to_string().contains(word))
+                    .unwrap()
+            };
+            for (source, first, last) in [(0, "First", "screen"), (4, "long", "several rows.")] {
+                let expected = find(first)..find(last) + 1;
+                assert_eq!(expected.len() > 1, columns == 22);
+                assert_eq!(
+                    crate::file_changes::project(&[source..source + 1], rows.clone()),
+                    vec![expected]
+                );
+            }
         }
     }
 

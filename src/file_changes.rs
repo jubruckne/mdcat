@@ -47,13 +47,13 @@ pub(crate) fn project(
     projected
 }
 
-/// Marker ranges ordered from the oldest shade to the newest shade.
+/// Marker ranges for older changes followed by recent changes.
 #[derive(Clone, Default)]
-pub(crate) struct MarkerRanges(pub(crate) [Vec<Range<usize>>; 3]);
+pub(crate) struct MarkerRanges(pub(crate) [Vec<Range<usize>>; 2]);
 
 impl MarkerRanges {
     fn newest(ranges: &[Range<usize>]) -> Self {
-        Self([Vec::new(), Vec::new(), ranges.to_vec()])
+        Self([Vec::new(), ranges.to_vec()])
     }
 
     pub(crate) fn project(
@@ -133,24 +133,13 @@ impl LineAges {
     }
 
     fn buckets(changed: &[(usize, Instant)]) -> MarkerRanges {
-        let Some(oldest) = changed.iter().map(|&(_, seen)| seen).min() else {
+        const RECENT_WINDOW: Duration = Duration::from_secs(10 * 60);
+        let Some(newest) = changed.iter().map(|&(_, seen)| seen).max() else {
             return MarkerRanges::default();
         };
-        let newest = changed
-            .iter()
-            .map(|&(_, seen)| seen)
-            .max()
-            .unwrap_or(oldest);
-        let span = newest.duration_since(oldest).as_nanos();
         let mut buckets = MarkerRanges::default();
         for &(row, seen) in changed {
-            // Choose the closest of the oldest, midpoint, and newest timestamps.
-            let shade = if span == 0 {
-                2
-            } else {
-                let offset = seen.duration_since(oldest).as_nanos();
-                ((4 * offset + span) / (2 * span)) as usize
-            };
+            let shade = usize::from(newest.duration_since(seen) <= RECENT_WINDOW);
             let ranges = &mut buckets.0[shade];
             if let Some(last) = ranges.last_mut().filter(|last| last.end == row) {
                 last.end += 1;
@@ -246,7 +235,7 @@ impl MarkdownSources {
         &self,
         table_rows: &[(usize, usize)],
         code_rows: &[usize],
-        prose_rows: &[usize],
+        prose_rows: &[Range<usize>],
         skipped_title: bool,
         output: &mut SourceRows,
     ) {
@@ -256,7 +245,7 @@ impl MarkdownSources {
             prose
                 .rev()
                 .zip(prose_rows.iter().rev())
-                .map(|(lines, &row)| (lines.clone(), row..row + 1)),
+                .map(|(lines, rows)| (lines.clone(), rows.clone())),
         );
         if self.table_lines.len() == table_rows.len() {
             output.extend(self.table_lines.iter().zip(table_rows).filter_map(
@@ -785,34 +774,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recent_changes_include_exactly_ten_minutes_before_the_latest_edit() {
+        let start = Instant::now();
+        let latest = start + Duration::from_secs(601);
+        let buckets = LineAges::buckets(&[
+            (0, latest),
+            (1, start),
+            (2, start + Duration::from_secs(1)),
+            (3, start + Duration::from_secs(2)),
+        ]);
+        assert_eq!(buckets.0, [vec![1..2], vec![0..1, 2..4]]);
+    }
+
+    #[test]
     fn line_ages_survive_insertions_and_restart_when_a_line_is_edited() {
         let start = Instant::now();
         let first = LineAges::observe("same\nearly edit\nsame again\n", &[1..2], start, None);
-        assert_eq!(first.buckets.0, [vec![], vec![], vec![1..2]]);
+        assert_eq!(first.buckets.0, [vec![], vec![1..2]]);
 
-        let second_seen = start + Duration::from_secs(10);
+        let second_seen = start + Duration::from_secs(300);
         let second = LineAges::observe(
             "same\nearly edit\nmiddle edit\nsame again\n",
             &[1..3],
             second_seen,
             Some(&first),
         );
-        let third_seen = start + Duration::from_secs(20);
+        let third_seen = start + Duration::from_secs(601);
         let third = LineAges::observe(
             "new edit\nsame\nearly edit\nmiddle edit\nsame again\n",
             &[0..1, 2..4],
             third_seen,
             Some(&second),
         );
-        assert_eq!(third.buckets.0, [vec![2..3], vec![3..4], vec![0..1]]);
+        assert_eq!(third.buckets.0, [vec![2..3], vec![0..1, 3..4]]);
 
         let revised = LineAges::observe(
             "new edit\nsame\nrevised edit\nmiddle edit\nsame again\n",
             &[0..1, 2..4],
-            third_seen + Duration::from_secs(10),
+            third_seen + Duration::from_secs(300),
             Some(&third),
         );
-        assert_eq!(revised.buckets.0, [vec![3..4], vec![0..1], vec![2..3]]);
+        assert_eq!(revised.buckets.0, [vec![3..4], vec![0..1, 2..3]]);
     }
 
     #[test]

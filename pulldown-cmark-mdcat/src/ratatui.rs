@@ -996,6 +996,27 @@ pub fn push_linked_text_with_block_rows<'e>(
     code_rows: Option<&mut Vec<usize>>,
     prose_rows: Option<&mut Vec<usize>>,
 ) -> Result<(Text<'static>, Vec<LinkRegion>, TableBounds, TableRows)> {
+    let mut ranges = Vec::new();
+    let result = push_linked_text_with_block_ranges(
+        settings, environment, resource_handler, events, table_columns, code_rows,
+        prose_rows.as_ref().map(|_| &mut ranges),
+    )?;
+    if let Some(rows) = prose_rows {
+        rows.extend(ranges.into_iter().map(|range| range.start));
+    }
+    Ok(result)
+}
+
+/// Record code block starts and the displayed row ranges of prose, including wraps.
+pub fn push_linked_text_with_block_ranges<'e>(
+    settings: &Settings,
+    environment: &Environment,
+    resource_handler: &dyn ResourceUrlHandler,
+    events: impl Iterator<Item = Event<'e>>,
+    table_columns: u16,
+    code_rows: Option<&mut Vec<usize>>,
+    prose_rows: Option<&mut Vec<std::ops::Range<usize>>>,
+) -> Result<(Text<'static>, Vec<LinkRegion>, TableBounds, TableRows)> {
     let tty_settings = Settings {
         terminal_capabilities: TerminalProgram::Ansi.capabilities(),
         terminal_size: settings.terminal_size,
@@ -1029,7 +1050,7 @@ fn ansi_to_linked_text(input: &str) -> (Text<'static>, Vec<LinkRegion>) {
 fn ansi_to_linked_text_with_tables(
     input: &str,
     mut code_rows: Option<&mut Vec<usize>>,
-    mut prose_rows: Option<&mut Vec<usize>>,
+    mut prose_rows: Option<&mut Vec<std::ops::Range<usize>>>,
 ) -> (Text<'static>, Vec<LinkRegion>, TableBounds, TableRows) {
     let mut tables = Vec::new();
     let mut table_rows: TableRows = Vec::new();
@@ -1063,7 +1084,12 @@ fn ansi_to_linked_text_with_tables(
                 if let Some(osc) = parse_escape(&mut chars, &mut style) {
                     if osc == crate::PROSE_MARKER {
                         if let Some(rows) = prose_rows.as_deref_mut() {
-                            rows.push(builder.lines.len());
+                            let start = builder.lines.len();
+                            rows.push(start..start + 1);
+                        }
+                    } else if osc == crate::PROSE_END_MARKER {
+                        if let Some(range) = prose_rows.as_deref_mut().and_then(|rows| rows.last_mut()) {
+                            range.end = builder.lines.len() + 1;
                         }
                     }
                     if osc == crate::CODE_BLOCK_MARKER {
