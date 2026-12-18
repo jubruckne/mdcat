@@ -5358,9 +5358,9 @@ fn draw_scrollbar_markers(
 
 fn change_marker_styles(dark: bool) -> [Style; 2] {
     let older = if dark {
-        Color::Rgb(105, 130, 73)
+        Color::Rgb(112, 126, 95)
     } else {
-        Color::Rgb(61, 77, 55)
+        Color::Rgb(66, 75, 63)
     };
     [
         Style::default().fg(older),

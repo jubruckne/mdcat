@@ -1062,7 +1062,7 @@ fn chart_at(
 fn clustered(min: f64, max: f64) -> bool {
     min < max
         && min.is_sign_negative() == max.is_sign_negative()
-        && min.abs().min(max.abs()) >= 0.9 * min.abs().max(max.abs())
+        && min.abs().min(max.abs()) >= 0.85 * min.abs().max(max.abs())
 }
 
 // Use the whole series for the scale, even when only some rows are visible.
@@ -1102,17 +1102,19 @@ fn draw_series(
             if !value.is_finite() {
                 continue;
             }
-            // Two horizontal Braille positions per cell, centered vertically.
-            let dot = ((value - min) / (max - min) * f64::from(2 * width - 1)).round() as u16;
+            let dot = ((value - min) / (max - min) * f64::from(width - 1)).round() as u16;
             let color = group
                 .bar_colors
                 .first()
                 .copied()
                 .flatten()
                 .unwrap_or(Color::Cyan);
-            buffer[(left + dot / 2, y)]
-                .set_symbol(if dot % 2 == 0 { "⠆" } else { "⠰" })
-                .set_fg(if no_colour { Color::Reset } else { color });
+            let style = Style::default().fg(if no_colour { Color::Reset } else { color });
+            let guide = style.add_modifier(Modifier::DIM);
+            for x in left..left + dot {
+                buffer[(x, y)].set_symbol("┈").set_style(guide);
+            }
+            buffer[(left + dot, y)].set_symbol("●").set_style(style);
         }
         let style = if no_colour {
             Style::default()
@@ -1701,10 +1703,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zoom_requires_distinct_values_within_ten_percent() {
-        assert!(clustered(90.0, 100.0));
-        assert!(clustered(-100.0, -90.0));
-        assert!(!clustered(89.99, 100.0));
+    fn zoom_requires_distinct_values_within_fifteen_percent() {
+        assert!(clustered(85.0, 100.0));
+        assert!(clustered(-100.0, -85.0));
+        assert!(!clustered(84.99, 100.0));
+        assert!(!clustered(-100.0, -84.99));
         assert!(!clustered(-1.0, 1.0));
         assert!(!clustered(2.0, 2.0));
         assert!(!clustered(0.0, 0.0));
@@ -1746,7 +1749,22 @@ mod tests {
                 .unwrap();
             let buf = terminal.backend().buffer();
             let line = |y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
-            let dot = |y| (0..100).find(|&x| matches!(buf[(x, y)].symbol(), "⠆" | "⠰"));
+            let dot = |y| (0..100).find(|&x| buf[(x, y)].symbol() == "●");
+            assert_eq!(buf[(dot(6).unwrap(), 7)].symbol(), "└");
+            assert_eq!(buf[(dot(5).unwrap(), 7)].symbol(), "┘");
+            let left = dot(6).unwrap();
+            for y in [3, 5, 6] {
+                let end = dot(y).unwrap();
+                assert_eq!(line(y).matches('┈').count(), usize::from(end - left));
+                for x in left..end {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(cell.symbol(), "┈");
+                    assert_eq!(cell.fg, buf[(end, y)].fg);
+                    assert!(cell.modifier.contains(Modifier::DIM));
+                }
+                assert!(!buf[(end, y)].modifier.contains(Modifier::DIM));
+            }
+            assert!(!line(4).contains('┈'));
             assert!(line(3).contains("0.05712"));
             assert_eq!(dot(4), None);
             assert!(dot(6).unwrap() < dot(3).unwrap());
@@ -1788,7 +1806,8 @@ mod tests {
             .flat_map(|y| (0..100).map(move |x| buf[(x, y)].symbol()))
             .collect::<String>();
         assert_eq!(display.matches("zoom").count(), 1);
-        assert!(display.contains('⠆') && display.contains('⠰') && display.contains('█'));
+        assert_eq!(display.matches('●').count(), 2);
+        assert!(display.contains('█'));
     }
 
     #[test]

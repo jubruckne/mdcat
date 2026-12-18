@@ -133,7 +133,7 @@ impl LineAges {
     }
 
     fn buckets(changed: &[(usize, Instant)]) -> MarkerRanges {
-        const RECENT_WINDOW: Duration = Duration::from_secs(10 * 60);
+        const RECENT_WINDOW: Duration = Duration::from_secs(5 * 60);
         let Some(newest) = changed.iter().map(|&(_, seen)| seen).max() else {
             return MarkerRanges::default();
         };
@@ -794,9 +794,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recent_changes_include_exactly_ten_minutes_before_the_latest_edit() {
+    fn recent_changes_include_exactly_five_minutes_before_the_latest_edit() {
         let start = Instant::now();
-        let latest = start + Duration::from_secs(601);
+        let latest = start + Duration::from_secs(301);
         let buckets = LineAges::buckets(&[
             (0, latest),
             (1, start),
@@ -812,14 +812,14 @@ mod tests {
         let first = LineAges::observe("same\nearly edit\nsame again\n", &[1..2], start, None);
         assert_eq!(first.buckets.0, [vec![], vec![1..2]]);
 
-        let second_seen = start + Duration::from_secs(300);
+        let second_seen = start + Duration::from_secs(150);
         let second = LineAges::observe(
             "same\nearly edit\nmiddle edit\nsame again\n",
             &[1..3],
             second_seen,
             Some(&first),
         );
-        let third_seen = start + Duration::from_secs(601);
+        let third_seen = start + Duration::from_secs(301);
         let third = LineAges::observe(
             "new edit\nsame\nearly edit\nmiddle edit\nsame again\n",
             &[0..1, 2..4],
@@ -831,7 +831,7 @@ mod tests {
         let revised = LineAges::observe(
             "new edit\nsame\nrevised edit\nmiddle edit\nsame again\n",
             &[0..1, 2..4],
-            third_seen + Duration::from_secs(300),
+            third_seen + Duration::from_secs(150),
             Some(&third),
         );
         assert_eq!(revised.buckets.0, [vec![3..4], vec![0..1, 2..3]]);
