@@ -222,8 +222,8 @@ Web links are not launched.
 Use an ordinary click, without Command, so Ghostty passes it to mdcat.
 The normal less pager keeps its existing behavior.
 
-JSON files, JSON documents piped into `mdcat` (for example, `./make_json | mdcat`),
-and piped JSON Lines use a structured view with distinct colors for keys, strings, numbers,
+JSON and JSON Lines (`.jsonl`, `.ndjson`) files and piped input in either format
+use a structured view with distinct colors for keys, strings, numbers,
 and literals. Collapsed objects preview an identifying or first string-valued property, while collapsed
 arrays show their element count inside brackets. Arrays of up to four numbers always
 show their values on one row and cannot be folded, for example `"shape": [128000, 2048]`. Arrays with at least ten elements

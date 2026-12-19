@@ -61,6 +61,7 @@ pub(crate) fn source_language(extension: &str) -> &str {
     match extension {
         "h" | "hpp" | "hh" | "hxx" | "cc" | "cxx" | "metal" => "cpp",
         "py" => "python",
+        "jsonl" | "ndjson" => "json",
         "gv" => "dot",
         "txt" | "log" | "tsv" => "",
         other => other,
@@ -340,6 +341,8 @@ impl Document {
         } else if detect_json {
             crate::json_view::JsonView::parse(&source)
                 .or_else(|| crate::json_view::JsonView::parse_lines(&source))
+        } else if matches!(extension.as_str(), "jsonl" | "ndjson") {
+            crate::json_view::JsonView::parse_lines(&source)
         } else if extension == "json" {
             crate::json_view::JsonView::parse(&source)
         } else if matches!(extension.as_str(), "txt" | "log") {
@@ -1301,6 +1304,31 @@ mod tests {
         assert!(detail
             .input
             .contains("No saved GCC compiler timing report available."));
+    }
+
+    #[test]
+    fn json_lines_files_fold_records_and_keep_invalid_input_as_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for extension in ["jsonl", "NDJSON"] {
+            let path = dir.path().join(format!("passages.{extension}"));
+            let source = "{\"name\":\"first\"}\n{\"name\":\"second\"}\n";
+            std::fs::write(&path, source)?;
+            let doc = Document::load(path.clone(), Default::default())?;
+            assert_eq!(doc.path, path);
+            assert_eq!(doc.language.as_deref(), Some("json"));
+            let mut view = doc.json.unwrap();
+            assert_eq!(view.row_count(), 2);
+            assert!(view.toggle(0));
+            assert_eq!(view.row_count(), 4);
+
+            let invalid = "{}\n{\"name\":";
+            std::fs::write(&path, invalid)?;
+            let doc = Document::load(path, Default::default())?;
+            assert!(doc.json.is_none());
+            assert_eq!(doc.input, invalid);
+            assert_eq!(doc.language.as_deref(), Some("json"));
+        }
+        Ok(())
     }
 
     #[test]
