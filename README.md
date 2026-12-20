@@ -62,6 +62,20 @@ more text is available. End and Ctrl+F scan the remaining records. Decoded text
 over 8 MiB spills to a temporary file. Redirecting output or using `--no-browse` streams
 one JSON object per row.
 
+Green marks in the margin and scrollbar show working-tree changes. Existing changes
+start bright. As soon as mdcat detects another edit in that file, the original
+changes dim. Edits mdcat observes within five minutes of the latest edit stay
+bright. Restarting mdcat resets these ages.
+
+A background thread checks text files opened during the session, even while
+the terminal is unfocused. Every second it checks the visible file and up
+to two other files. One background slot cycles through all visited files.
+The second favors files modified in the last five minutes and otherwise
+continues the same rotation. In directory view only the two background
+slots are used. Directory previews alone do not add files to the
+rotation. Multiple edits between checks are observed together. Outside a Git
+repository, files still reload on changes but have no Git markers.
+
 Press Ctrl+B on a tracked text file to switch the current window to Git blame. Each source
 line shows its commit hash, author, date, and line number; uncommitted lines are
 marked as working-tree changes. Author, date, and line number colors fade from
@@ -103,8 +117,8 @@ Directories with changes open in changed-paths mode automatically; clean directo
 open with all files. Background polling refreshes every two seconds; `r` refreshes
 immediately. Refreshing preserves your current filter, selected file, and preview
 scroll position when the selected file remains available.
-Polling and redraws pause while the terminal reports the tab as unfocused, and
-polling resumes immediately on focus. Unchanged polls do not redraw the view.
+Directory polling and redraws pause while the terminal reports the tab as unfocused,
+and resume immediately on focus. Unchanged polls do not redraw the view.
 Files that newly appear or change during polling get a yellow dot for one minute
 after the marker is first drawn.
 The preview always compares HEAD → working tree, showing staged and unstaged

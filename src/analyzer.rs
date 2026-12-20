@@ -327,8 +327,8 @@ pub fn run(
     let mut terminal = enter_terminal()?;
     let result = (|| -> Result<()> {
         let mut text = Text::default();
-        let mut file_changes_worker = crate::file_changes::Worker::default();
-        let mut next_file_check = std::time::Instant::now();
+        let mut file_changes_worker = crate::file_changes::Worker::new()?;
+        let mut check_file = true;
         let mut highlighted_changes = None;
         let mut change_nav = ChangeNavigation::default();
         let mut rendered_source_rows = Vec::new();
@@ -394,7 +394,7 @@ pub fn run(
                 }
                 if matches!(event, Event::FocusGained) {
                     focused = true;
-                    next_file_check = std::time::Instant::now();
+                    check_file = true;
                     refresh_directories_on_focus(&mut document, &mut history);
                 }
             }
@@ -412,9 +412,10 @@ pub fn run(
                 }
             }
             poll_parent_directories(&mut history);
+            check_file |= document.poll_file_changes(&mut file_changes_worker);
             let now = std::time::Instant::now();
-            if now >= next_file_check && !selection.dragging && !dragging_scrollbar {
-                next_file_check = now + std::time::Duration::from_secs(2);
+            if check_file && !selection.dragging && !dragging_scrollbar {
+                check_file = false;
                 match document.reload_changed_file(options) {
                     Ok(Some(reloaded)) => {
                         if rendered_width.is_some() && document.language == reloaded.language {
@@ -933,15 +934,6 @@ pub fn run(
                 scroll
             };
             let show_working_tree_status = document.shows_working_tree_status();
-            if highlighted_changes.is_none()
-                && document.image.is_none()
-                && document.file_history.is_none()
-            {
-                document.poll_file_changes(
-                    &mut file_changes_worker,
-                    !no_colour && show_working_tree_status,
-                );
-            }
             if show_working_tree_status && highlighted_changes.is_none() {
                 let formatted = document.is_formatted();
                 if let Some(mut rows) = document
@@ -1839,7 +1831,7 @@ pub fn run(
                     focused = false;
                 }
                 Event::FocusGained => {
-                    next_file_check = std::time::Instant::now();
+                    check_file = true;
                     refresh_directories_on_focus(&mut document, &mut history);
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release && link_picker.is_some() => {
@@ -5357,18 +5349,12 @@ fn draw_scrollbar_markers(
 }
 
 fn change_marker_styles(dark: bool) -> [Style; 2] {
-    let older = if dark {
-        Color::Rgb(112, 126, 95)
+    let (older, recent) = if dark {
+        (Color::Rgb(112, 126, 95), Color::Rgb(191, 240, 100))
     } else {
-        Color::Rgb(66, 75, 63)
+        (Color::Rgb(66, 75, 63), Color::Rgb(35, 100, 30))
     };
-    [
-        Style::default().fg(older),
-        Style {
-            fg: crate::diff_view::after_style(dark).fg,
-            ..Style::default()
-        },
-    ]
+    [Style::default().fg(older), Style::default().fg(recent)]
 }
 
 struct ChangeScroll {

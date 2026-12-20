@@ -1,14 +1,14 @@
-//! Working-tree line changes for an open source file.
+//! Working-tree line changes for text files visited during a viewer session.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::{OsStr, OsString},
     fs::{self, Metadata},
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver},
         Arc,
     },
     time::{Duration, Instant, SystemTime},
@@ -72,9 +72,12 @@ struct ChangeAges {
     formatted: Option<Arc<LineAges>>,
 }
 
+#[derive(Default)]
 struct LineAges {
     signatures: Vec<u64>,
-    changed: Vec<(usize, Instant)>,
+    // None marks lines already present in the first Git diff.
+    changed: Vec<(usize, Option<Instant>)>,
+    initial: bool,
     buckets: MarkerRanges,
 }
 
@@ -92,7 +95,7 @@ impl LineAges {
             .cloned()
             .flatten()
             .filter(|&row| row < signatures.len())
-            .map(|row| (row, seen))
+            .map(|row| (row, previous.map(|_| seen)))
             .collect();
         if let Some(previous) = previous {
             let mut retain = |old: Range<usize>, new: Range<usize>| {
@@ -124,22 +127,29 @@ impl LineAges {
                 }
             }
         }
-        let buckets = Self::buckets(&changed);
+        // An unchanged refresh keeps the initial diff bright. Even a deletion
+        // ends that state, though it leaves no new line to timestamp.
+        let initial = previous.is_none_or(|old| {
+            old.initial && old.signatures == signatures && old.changed == changed
+        });
+        let buckets = Self::buckets(&changed, initial);
         Self {
             signatures,
             changed,
+            initial,
             buckets,
         }
     }
 
-    fn buckets(changed: &[(usize, Instant)]) -> MarkerRanges {
+    fn buckets(changed: &[(usize, Option<Instant>)], initial: bool) -> MarkerRanges {
         const RECENT_WINDOW: Duration = Duration::from_secs(5 * 60);
-        let Some(newest) = changed.iter().map(|&(_, seen)| seen).max() else {
-            return MarkerRanges::default();
-        };
+        let newest = changed.iter().filter_map(|&(_, seen)| seen).max();
         let mut buckets = MarkerRanges::default();
         for &(row, seen) in changed {
-            let shade = usize::from(newest.duration_since(seen) <= RECENT_WINDOW);
+            let recent = newest
+                .zip(seen)
+                .is_some_and(|(latest, edit)| latest.duration_since(edit) <= RECENT_WINDOW);
+            let shade = usize::from(initial || recent);
             let ranges = &mut buckets.0[shade];
             if let Some(last) = ranges.last_mut().filter(|last| last.end == row) {
                 last.end += 1;
@@ -305,6 +315,7 @@ struct Snapshot {
     len: u64,
     modified: SystemTime,
     json: bool,
+    git: bool,
 }
 
 pub(crate) struct FileChanges {
@@ -314,7 +325,13 @@ pub(crate) struct FileChanges {
 }
 
 impl FileChanges {
-    pub(crate) fn new(path: &Path, root: &Path, metadata: &Metadata, json: bool) -> Option<Self> {
+    pub(crate) fn new(
+        path: &Path,
+        project: Option<&Path>,
+        metadata: &Metadata,
+        json: bool,
+    ) -> Option<Self> {
+        let root = project.or_else(|| path.parent())?;
         Some(Self {
             snapshot: Snapshot {
                 root: root.to_owned(),
@@ -322,6 +339,7 @@ impl FileChanges {
                 len: metadata.len(),
                 modified: metadata.modified().ok()?,
                 json,
+                git: project.is_some(),
             },
             observed: Instant::now(),
             changes: None,
@@ -401,72 +419,222 @@ impl Changes {
     }
 }
 
-#[derive(Default)]
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PRIORITY_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+struct Visit {
+    snapshot: Snapshot,
+    formatted: Option<String>,
+    updates: mpsc::Sender<Update>,
+}
+
+enum Update {
+    Ready(Changes),
+    Reload,
+}
+
 pub(crate) struct Worker {
-    pending: Option<Receiver<(Snapshot, Option<Changes>)>>,
-    ages: HashMap<PathBuf, ChangeAges>,
+    visits: mpsc::Sender<Option<Visit>>,
+    current: Option<(Instant, bool)>,
+    updates: Option<Receiver<Update>>,
 }
 
 impl Worker {
-    /// Only run one Git job at a time. If the user navigates away while it is
-    /// running, the next poll schedules the current file instead of queuing it.
-    pub(crate) fn poll(
-        &mut self,
-        file: &mut FileChanges,
-        formatted: Option<&str>,
-        track_age: bool,
-    ) {
-        let ready = |changes: &Changes| changes.display_lines(formatted.is_some()).is_some();
-        if file.changes.as_ref().is_some_and(ready) {
-            return;
-        }
-        if let Some(pending) = &self.pending {
-            let result = pending.try_recv();
-            if matches!(result, Err(TryRecvError::Empty)) {
-                return;
-            }
-            self.pending = None;
-            if let Ok((snapshot, changes)) = result {
-                if let Some(changes) = changes.as_ref().filter(|_| track_age) {
-                    let path = snapshot.root.join(&snapshot.relative);
-                    if changes.lines.is_empty() {
-                        self.ages.remove(&path);
-                    } else if changes.ages.source.is_some() {
-                        self.ages.insert(path, changes.ages.clone());
-                    }
-                }
-                if snapshot == file.snapshot {
-                    let changes = changes.unwrap_or_default();
-                    let done = ready(&changes);
-                    file.changes = Some(changes);
-                    if done {
-                        return;
-                    }
-                }
-            }
-        }
+    pub(crate) fn new() -> std::io::Result<Self> {
+        let (visits, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("mdcat-file-changes".into())
+            .spawn(move || Tracker::default().run(receiver))?;
+        Ok(Self {
+            visits,
+            current: None,
+            updates: None,
+        })
+    }
 
-        let snapshot = file.snapshot.clone();
-        let formatted = formatted.map(str::to_owned);
-        let age_seed = track_age.then(|| {
-            let path = snapshot.root.join(&snapshot.relative);
-            (
-                file.observed,
-                self.ages.get(&path).cloned().unwrap_or_default(),
-            )
-        });
-        let (sender, receiver) = mpsc::channel();
-        let worker = std::thread::Builder::new().name("mdcat-file-changes".into());
-        if worker
-            .spawn(move || {
-                let changes = snapshot.read_changes(formatted.as_deref(), age_seed);
-                let _ = sender.send((snapshot, changes));
-            })
-            .is_ok()
-        {
-            self.pending = Some(receiver);
+    pub(crate) fn leave(&mut self) {
+        if self.current.take().is_some() {
+            self.updates = None;
+            let _ = self.visits.send(None);
+        }
+    }
+
+    /// Each visit has its own reply channel so a late result cannot replace
+    /// the markers of a newer document, even on a quick return to the same path.
+    pub(crate) fn poll(&mut self, file: &mut FileChanges, formatted: Option<&str>) -> bool {
+        let key = (file.observed, formatted.is_some());
+        if self.current != Some(key) {
+            let (updates, receiver) = mpsc::channel();
+            let visit = Visit {
+                snapshot: file.snapshot.clone(),
+                formatted: formatted.map(str::to_owned),
+                updates,
+            };
+            file.changes = None;
+            self.current = Some(key);
+            self.updates = Some(receiver);
+            let _ = self.visits.send(Some(visit));
+        }
+        let mut reload = false;
+        if let Some(updates) = &self.updates {
+            for update in updates.try_iter() {
+                match update {
+                    Update::Ready(changes) => file.changes = Some(changes),
+                    Update::Reload => reload = true,
+                }
+            }
+        }
+        reload
+    }
+}
+
+struct TrackedFile {
+    snapshot: Snapshot,
+    ages: ChangeAges,
+    formatted: bool,
+}
+
+impl TrackedFile {
+    fn observe(&mut self, snapshot: Snapshot, formatted: Option<&str>) -> Option<Changes> {
+        self.formatted |= formatted.is_some();
+        let changes =
+            snapshot.read_changes(formatted, Some((Instant::now(), self.ages.clone())))?;
+        self.snapshot = snapshot;
+        self.ages = if changes.lines.is_empty() {
+            // A clean visit is a baseline too. The next edit has a known age.
+            let clean = Arc::new(LineAges::default());
+            ChangeAges {
+                source: Some(clean.clone()),
+                formatted: Some(clean),
+            }
         } else {
-            file.changes = Some(Changes::default());
+            changes.ages.clone()
+        };
+        Some(changes)
+    }
+}
+
+#[derive(Default)]
+struct Tracker {
+    files: HashMap<PathBuf, TrackedFile>,
+    background: VecDeque<PathBuf>,
+    active: Option<(PathBuf, mpsc::Sender<Update>)>,
+    // Reuse the tick's diff when the viewer reloads that exact version.
+    refreshed: Option<(Snapshot, Changes)>,
+}
+
+impl Tracker {
+    fn run(mut self, visits: Receiver<Option<Visit>>) {
+        let mut next = Instant::now() + POLL_INTERVAL;
+        loop {
+            let wait = next.saturating_duration_since(Instant::now());
+            match visits.recv_timeout(wait) {
+                Ok(visit) => self.visit(visit),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+            }
+            if Instant::now() >= next {
+                next = Instant::now() + POLL_INTERVAL;
+                self.tick();
+            }
+        }
+    }
+
+    fn visit(&mut self, visit: Option<Visit>) {
+        let refreshed = self.refreshed.take();
+        if let Some((path, _)) = self.active.take() {
+            self.background.push_back(path);
+        }
+        let Some(Visit {
+            snapshot,
+            formatted,
+            updates,
+        }) = visit
+        else {
+            return;
+        };
+        let path = snapshot.root.join(&snapshot.relative);
+        self.background.retain(|other| other != &path);
+        let file = self
+            .files
+            .entry(path.clone())
+            .or_insert_with(|| TrackedFile {
+                snapshot: snapshot.clone(),
+                ages: ChangeAges::default(),
+                formatted: false,
+            });
+        // A document restored from navigation history may predate a background edit.
+        if !snapshot.matches(&path) {
+            let _ = updates.send(Update::Reload);
+        } else if snapshot.git {
+            let changes = refreshed
+                .filter(|(version, changes)| {
+                    *version == snapshot && changes.display_lines(formatted.is_some()).is_some()
+                })
+                .map(|(_, changes)| changes)
+                .or_else(|| file.observe(snapshot, formatted.as_deref()))
+                .unwrap_or_default();
+            let _ = updates.send(Update::Ready(changes));
+        } else {
+            file.snapshot = snapshot;
+        }
+        self.active = Some((path, updates));
+    }
+
+    fn tick(&mut self) {
+        if let Some((path, updates)) = &self.active {
+            let file = self.files.get_mut(path).unwrap();
+            if let Some(changes) = Self::check(path, file, Some(updates)) {
+                self.refreshed = Some((file.snapshot.clone(), changes));
+            }
+        }
+        for path in self.next_background(SystemTime::now()).into_iter().flatten() {
+            Self::check(&path, self.files.get_mut(&path).unwrap(), None);
+            self.background.push_back(path);
+        }
+    }
+
+    fn next_background(&mut self, now: SystemTime) -> [Option<PathBuf>; 2] {
+        // Always advance the full rotation. Prefer the least recently checked
+        // active file for the second slot, using only cached modification times.
+        let first = self.background.pop_front();
+        let priority = self.background.iter().position(|path| {
+            now.duration_since(self.files[path].snapshot.modified)
+                .is_ok_and(|age| age < PRIORITY_WINDOW)
+        });
+        let second = self.background.remove(priority.unwrap_or(0));
+        [first, second]
+    }
+
+    fn check(
+        path: &Path,
+        file: &mut TrackedFile,
+        updates: Option<&mpsc::Sender<Update>>,
+    ) -> Option<Changes> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.is_file() || file.snapshot.matches_metadata(&metadata) {
+            return None;
+        }
+        let modified = metadata.modified().ok()?;
+        let snapshot = Snapshot {
+            len: metadata.len(),
+            modified,
+            ..file.snapshot.clone()
+        };
+        if let Some(updates) = updates {
+            let _ = updates.send(Update::Reload);
+        }
+        if snapshot.git {
+            // Keep tracking while the UI is asleep, including the formatted
+            // line mapping for files previously viewed with clang-format.
+            let formatted = file
+                .formatted
+                .then(|| crate::code_format::format(&mdcat::binary::read_text(path).ok()?).ok())
+                .flatten();
+            file.observe(snapshot, formatted.as_deref())
+        } else {
+            file.snapshot = snapshot;
+            None
         }
     }
 }
@@ -793,17 +961,207 @@ fn formatted_diff_rows(baseline: &str, input: &str) -> Vec<Range<usize>> {
 mod tests {
     use super::*;
 
+    fn visit_file(tracker: &mut Tracker, path: &Path, root: Option<&Path>) -> Receiver<Update> {
+        let (updates, receiver) = mpsc::channel();
+        let json = path.extension().is_some_and(|ext| ext == "json");
+        let file = FileChanges::new(path, root, &fs::metadata(path).unwrap(), json).unwrap();
+        tracker.visit(Some(Visit {
+            snapshot: file.snapshot,
+            formatted: None,
+            updates,
+        }));
+        receiver
+    }
+
+    #[test]
+    fn ticks_check_the_foreground_and_two_distinct_background_files_in_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = Tracker::default();
+        let paths = ["a.json", "b.md", "c.rs", "d.txt", "e.cpp"].map(|name| dir.path().join(name));
+        for path in &paths {
+            fs::write(path, "1").unwrap();
+            visit_file(&mut tracker, path, None);
+        }
+        let visible = visit_file(&mut tracker, &paths[4], None);
+        let lengths = |tracker: &Tracker| {
+            paths
+                .each_ref()
+                .map(|path| tracker.files[path].snapshot.len)
+        };
+        for path in &paths {
+            fs::write(path, "22").unwrap();
+        }
+        tracker.tick();
+        assert_eq!(lengths(&tracker), [2, 2, 1, 1, 2]);
+        assert!(matches!(visible.try_recv(), Ok(Update::Reload)));
+        for path in &paths {
+            fs::write(path, "333").unwrap();
+        }
+        tracker.tick();
+        assert_eq!(lengths(&tracker), [2, 2, 3, 3, 3]);
+        assert!(matches!(visible.try_recv(), Ok(Update::Reload)));
+
+        // Directory view leaves the foreground slot unused.
+        tracker.visit(None);
+        for path in &paths {
+            fs::write(path, "4444").unwrap();
+        }
+        tracker.tick();
+        assert_eq!(lengths(&tracker), [4, 4, 3, 3, 3]);
+        tracker.tick();
+        assert_eq!(lengths(&tracker), [4, 4, 4, 4, 3]);
+        tracker.tick();
+        assert_eq!(lengths(&tracker), [4, 4, 4, 4, 4]);
+        visit_file(&mut tracker, &paths[1], None);
+        assert_eq!(tracker.background.len(), 4);
+        assert!(!tracker.background.contains(&paths[1]));
+    }
+
+    #[test]
+    fn recent_files_get_extra_turns_without_starving_older_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = Tracker::default();
+        let paths = ["a", "b", "c", "d", "e"].map(|name| dir.path().join(name));
+        let now = SystemTime::now();
+        for (index, path) in paths.iter().enumerate() {
+            fs::write(path, "text").unwrap();
+            visit_file(&mut tracker, path, None);
+            tracker.files.get_mut(path).unwrap().snapshot.modified =
+                if index < 3 { now - PRIORITY_WINDOW } else { now };
+        }
+        tracker.visit(None);
+        let mut turn = |time| {
+            let pair = tracker.next_background(time).map(Option::unwrap);
+            tracker.background.extend(pair.iter().cloned());
+            pair.map(|path| paths.iter().position(|p| *p == path).unwrap())
+        };
+        assert_eq!(turn(now), [0, 3]);
+        assert_eq!(turn(now), [1, 4]);
+        assert_eq!(turn(now), [2, 3]);
+        // After the priority window, both slots follow the normal queue.
+        assert_eq!(turn(now + PRIORITY_WINDOW), [0, 1]);
+        assert_eq!(turn(now + PRIORITY_WINDOW), [4, 2]);
+    }
+
+    #[test]
+    fn worker_detects_edits_while_the_viewer_is_idle() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let root = dir.path();
+        let path = root.join("example.txt");
+        fs::write(&path, "preexisting\n").unwrap();
+        let load =
+            || FileChanges::new(&path, Some(root), &fs::metadata(&path).unwrap(), false).unwrap();
+        let mut worker = Worker::new().unwrap();
+        let mut file = load();
+        worker.poll(&mut file, None);
+        let receive = |worker: &Worker| {
+            worker
+                .updates
+                .as_ref()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+        };
+        if file.changes.is_none() {
+            assert!(matches!(receive(&worker), Update::Ready(_)));
+        }
+        fs::write(&path, "preexisting\nwhile idle\n").unwrap();
+        // No UI polls or navigation commands until the timer fires.
+        assert!(matches!(receive(&worker), Update::Reload));
+        let mut next = load();
+        worker.poll(&mut next, None);
+        let changes = next.changes.unwrap_or_else(|| {
+            let Update::Ready(changes) = receive(&worker) else {
+                panic!("expected changes")
+            };
+            changes
+        });
+        assert_eq!(
+            changes.markers(false, None).unwrap().0,
+            [vec![0..1], vec![1..2]]
+        );
+    }
+
+    #[test]
+    fn background_edits_keep_their_observation_times_when_reopened() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let root = dir.path();
+        let mut tracker = Tracker::default();
+        let json = root.join("visited.json");
+        let md = root.join("visited.md");
+        let code = root.join("visited.rs");
+        for path in [&json, &md, &code] {
+            fs::write(path, "1\n").unwrap();
+            visit_file(&mut tracker, path, Some(root));
+        }
+        for path in [&json, &md, &code] {
+            fs::write(path, "1\n22\n").unwrap();
+        }
+        tracker.tick();
+        let ages =
+            |tracker: &Tracker, path: &Path| tracker.files[path].ages.source.clone().unwrap();
+        let observed = ages(&tracker, &json).changed[1].1.unwrap();
+        for path in [&json, &md, &code] {
+            assert_eq!(ages(&tracker, path).buckets.0, [vec![0..1], vec![1..2]]);
+        }
+        tracker.visit(None);
+        fs::write(&json, "1\n22\n333\n").unwrap();
+        tracker.tick();
+        let before = ages(&tracker, &json);
+        assert_eq!(before.changed[1].1, Some(observed));
+        assert!(before.changed[2].1.unwrap() > observed);
+        let reopened = visit_file(&mut tracker, &json, Some(root));
+        let Update::Ready(changes) = reopened.recv().unwrap() else {
+            panic!("expected changes")
+        };
+        assert_eq!(
+            changes.ages.source.as_ref().unwrap().changed,
+            before.changed
+        );
+        assert_eq!(
+            changes.markers(false, Some("1\n22\n333\n")).unwrap().0,
+            [vec![0..2], vec![2..9]]
+        );
+    }
+
     #[test]
     fn recent_changes_include_exactly_five_minutes_before_the_latest_edit() {
         let start = Instant::now();
         let latest = start + Duration::from_secs(301);
-        let buckets = LineAges::buckets(&[
-            (0, latest),
-            (1, start),
-            (2, start + Duration::from_secs(1)),
-            (3, start + Duration::from_secs(2)),
-        ]);
+        let buckets = LineAges::buckets(
+            &[
+                (0, Some(latest)),
+                (1, Some(start)),
+                (2, Some(start + Duration::from_secs(1))),
+                (3, Some(start + Duration::from_secs(2))),
+            ],
+            false,
+        );
         assert_eq!(buckets.0, [vec![1..2], vec![0..1, 2..4]]);
+    }
+
+    #[test]
+    fn initial_diff_stays_bright_until_an_edit_even_if_it_only_deletes_lines() {
+        let now = Instant::now();
+        let first = LineAges::observe("a\nb\n", &[0..2], now, None);
+        let refresh = LineAges::observe("a\nb\n", &[0..2], now, Some(&first));
+        assert_eq!(refresh.buckets.0, [vec![], vec![0..2]]);
+        let deleted = LineAges::observe("a\n", &[0..1], now, Some(&refresh));
+        assert_eq!(deleted.buckets.0, [vec![0..1], vec![]]);
+    }
+
+    #[test]
+    fn edits_after_a_clean_snapshot_share_the_recent_window() {
+        let now = Instant::now();
+        let clean = LineAges::default();
+        let first = LineAges::observe("a\n", &[0..1], now, Some(&clean));
+        let next = LineAges::observe(
+            "a\nb\n",
+            &[0..2],
+            now + Duration::from_secs(1),
+            Some(&first),
+        );
+        assert_eq!(next.buckets.0, [vec![], vec![0..2]]);
     }
 
     #[test]
@@ -819,6 +1177,7 @@ mod tests {
             second_seen,
             Some(&first),
         );
+        assert_eq!(second.buckets.0, [vec![1..2], vec![2..3]]);
         let third_seen = start + Duration::from_secs(301);
         let third = LineAges::observe(
             "new edit\nsame\nearly edit\nmiddle edit\nsame again\n",
@@ -862,7 +1221,7 @@ mod tests {
         )
         .unwrap();
         let changes = |path: &Path| {
-            FileChanges::new(path, root, &fs::metadata(path).unwrap(), false)
+            FileChanges::new(path, Some(root), &fs::metadata(path).unwrap(), false)
                 .unwrap()
                 .snapshot
                 .read_changes(None, None)

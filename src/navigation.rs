@@ -278,14 +278,12 @@ impl Document {
         }
         let mut document = Self::from_source(path, source, options)?;
         if !document.has_inline_model_metadata() {
-            if let Some(root) = &document.project_root {
-                document.file_changes = crate::file_changes::FileChanges::new(
-                    &document.path,
-                    root,
-                    metadata,
-                    document.json.is_some(),
-                );
-            }
+            document.file_changes = crate::file_changes::FileChanges::new(
+                &document.path,
+                document.project_root.as_deref(),
+                metadata,
+                document.json.is_some(),
+            );
         }
         Ok(document)
     }
@@ -967,7 +965,8 @@ impl Document {
     }
 
     pub(crate) fn shows_working_tree_status(&self) -> bool {
-        self.file_changes.is_some()
+        self.project_root.is_some()
+            && self.file_changes.is_some()
             && self.language.as_deref() != Some("mermaid")
             && self.diff.is_none()
             && self.blame.is_none()
@@ -980,11 +979,10 @@ impl Document {
         &self,
         options: mdcat::RenderOptions,
     ) -> Result<Option<Self>> {
-        if !self.shows_working_tree_status()
-            || !self
-                .file_changes
-                .as_ref()
-                .is_some_and(|file| file.changed_on_disk(&self.path))
+        if !self
+            .file_changes
+            .as_ref()
+            .is_some_and(|file| file.changed_on_disk(&self.path))
         {
             return Ok(None);
         }
@@ -1022,17 +1020,17 @@ impl Document {
     pub(crate) fn poll_file_changes(
         &mut self,
         worker: &mut crate::file_changes::Worker,
-        track_age: bool,
-    ) {
+    ) -> bool {
         let formatted = if self.is_formatted() {
             Some(self.input.as_str())
-        } else if track_age {
-            self.formatted_input.as_deref()
         } else {
-            None
+            self.formatted_input.as_deref()
         };
         if let Some(changes) = &mut self.file_changes {
-            worker.poll(changes, formatted, track_age);
+            worker.poll(changes, formatted)
+        } else {
+            worker.leave();
+            false
         }
     }
 
