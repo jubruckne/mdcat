@@ -264,6 +264,7 @@ fn h1_rules<'e>(
                     break;
                 }
                 match &part {
+                    Event::InlineHtml(tag) if render::reader_style(tag).is_some() => {}
                     Event::Text(text)
                     | Event::Code(text)
                     | Event::InlineHtml(text)

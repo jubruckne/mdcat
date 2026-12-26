@@ -59,6 +59,7 @@ mod tensor_normalization;
 mod tensor_stats;
 mod tensor_view;
 mod text_selection;
+mod web_view;
 
 /// Clear the terminal screen and scrollback, then move the cursor home.
 fn clear_screen() {
@@ -392,6 +393,8 @@ fn main() {
     };
     let tabs = args.tabs.or_else(|| defaults.and_then(|d| d.tabs));
     let render_options = mdcat::RenderOptions {
+        local_only,
+        full_page: args.full_page,
         margin,
         smart_punctuation,
         emoji,
@@ -525,7 +528,11 @@ fn main() {
             eprintln!("Error: --watch cannot be combined with --paginate");
             std::process::exit(1);
         }
-        if args.watch && (filenames.len() != 1 || filenames[0] == "-") {
+        if args.watch
+            && (filenames.len() != 1
+                || filenames[0] == "-"
+                || mdcat::resources::web_url(&filenames[0]).is_some())
+        {
             eprintln!("Error: --watch requires exactly one file argument (not stdin)");
             std::process::exit(1);
         }

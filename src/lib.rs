@@ -15,8 +15,10 @@
 pub mod binary;
 pub mod gguf_view;
 pub mod graphviz;
-pub mod tsv;
+mod html;
+pub use html::{html_input, is_html_path, web_input, ArticleView};
 pub mod parquet_view;
+pub mod tsv;
 
 use std::borrow::Cow;
 use std::io::stdin;
@@ -68,6 +70,12 @@ fn grouped_integer(value: u64) -> String {
         result.push(digit);
     }
     result
+}
+
+/// Whether the file is a standalone SVG document.
+pub fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
 }
 
 /// Whether a path has a supported raster-image filename extension.
@@ -191,6 +199,10 @@ pub fn read_input<T: AsRef<str>>(filename: T) -> Result<(PathBuf, String)> {
 /// is transformed before and during rendering.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderOptions {
+    /// Disable web navigation as well as remote resources.
+    pub local_only: bool,
+    /// Keep the full web page even when an article is detected.
+    pub full_page: bool,
     /// Frame the document, placing its first top-level H1 in the top border.
     ///
     /// Callers must shrink `settings.terminal_size` by 4 columns beforehand so wrapping still
@@ -238,7 +250,9 @@ pub fn process_file(
         }
     };
 
-    let path = Path::new(filename);
+    let web = resources::web_url(filename);
+    // URL paths and query strings can themselves end in a local file extension.
+    let path = Path::new(if web.is_some() { "-" } else { filename });
     let dump = |output: &mut Output| -> Result<()> {
         binary::dump(path, BufWriter::new(output.writer())).or_else(ignore_broken_pipe)?;
         Ok(())
@@ -246,12 +260,19 @@ pub fn process_file(
     if parquet_view::matches(path) && path.is_file() {
         let result = parquet_view::write_rows(path, BufWriter::new(output.writer()));
         return match result {
-            Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => Ok(()),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+            {
+                Ok(())
+            }
             Err(error) if error.is::<binary::BinaryData>() => dump(output),
             result => result,
         };
     }
-    let dot_source = if graphviz::is_dot_path(path) {
+    let svg = is_svg_path(path);
+    let vector_source = if svg || graphviz::is_dot_path(path) {
         let source = match binary::read_text(path) {
             Ok(source) => source,
             Err(error) if error.is::<binary::BinaryData>() => return dump(output),
@@ -276,7 +297,7 @@ pub fn process_file(
             return dump(output);
         }
     }
-    if dot_source.is_some() || is_image_path(path) {
+    if vector_source.is_some() || is_image_path(path) {
         let path = path.canonicalize()?;
         let environment =
             Environment::for_local_directory(&path.parent().context("Missing image parent")?)?;
@@ -306,7 +327,13 @@ pub fn process_file(
         let pixels = image_size
             .pixels
             .expect("direct image bounds have pixel dimensions");
-        let image_handler = match dot_source {
+        let image_handler = match vector_source {
+            Some(source) if svg => {
+                DirectImageHandler::Png(pulldown_cmark_mdcat::resources::render_svg_to_png_within(
+                    source.as_bytes(),
+                    pixels,
+                )?)
+            }
             Some(source) => DirectImageHandler::Png(graphviz::render_png(&source, pixels)?),
             None => DirectImageHandler::Raster {
                 inner: resource_handler,
@@ -334,25 +361,39 @@ pub fn process_file(
         sink.flush()?;
         return Ok(());
     }
-    let (base_dir, input) = match read_input(filename) {
-        Ok(input) => input,
-        Err(error) if filename != "-" && binary::fallback(path, &error) => return dump(output),
-        Err(error) => return Err(error),
-    };
-    event!(
-        Level::TRACE,
-        "Read input, using {} as base directory",
-        base_dir.display()
-    );
+    let input;
+    let web_assets;
     let markdown;
-    let parser: Box<dyn Iterator<Item = pulldown_cmark::Event>> = if tsv::is_tsv_path(path) {
-        Box::new(tsv::table_events(&input).into_iter())
+    let env;
+    let parser: Box<dyn Iterator<Item = pulldown_cmark::Event>> = if let Some(url) = web {
+        let page = resources::load_page(url, render_options)?;
+        web_assets = Some(page.assets);
+        env = Environment::for_localhost(page.url)?;
+        markdown = Cow::Owned(page.input);
+        markdown_events(env.base_url.as_str(), &markdown, render_options)
     } else {
-        markdown = markdown_input(&input, render_options);
-        markdown_events(filename, &markdown, render_options)
+        web_assets = None;
+        let base_dir;
+        (base_dir, input) = match read_input(filename) {
+            Ok(input) => input,
+            Err(error) if filename != "-" && binary::fallback(path, &error) => return dump(output),
+            Err(error) => return Err(error),
+        };
+        env = Environment::for_local_directory(&base_dir)?;
+        if tsv::is_tsv_path(path) {
+            Box::new(tsv::table_events(&input).into_iter())
+        } else {
+            markdown = if is_html_path(path) {
+                Cow::Owned(html_input(path, &input, render_options)?)
+            } else {
+                markdown_input(&input, render_options)
+            };
+            markdown_events(filename, &markdown, render_options)
+        }
     };
-    let env = Environment::for_local_directory(&base_dir)?;
-
+    let resource_handler = web_assets
+        .as_ref()
+        .map_or(resource_handler, |assets| assets as &dyn ResourceUrlHandler);
     let mut sink = BufWriter::new(output.writer());
     writeln!(sink).or_else(ignore_broken_pipe)?;
     if render_options.margin {
@@ -416,9 +457,13 @@ fn markdown_events<'a>(
 ) -> Box<dyn Iterator<Item = pulldown_cmark::Event<'a>> + 'a> {
     let options = markdown_options(render_options.smart_punctuation);
     let toc_events = if render_options.toc {
-        let file_ref = (filename != "-")
-            .then(|| Path::new(filename).file_name()?.to_str())
-            .flatten();
+        let file_ref = if resources::web_url(filename).is_some() {
+            Some(filename)
+        } else {
+            (filename != "-")
+                .then(|| Path::new(filename).file_name()?.to_str())
+                .flatten()
+        };
         toc::build_toc_events(input, options, file_ref)
     } else {
         Vec::new()

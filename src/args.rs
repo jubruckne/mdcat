@@ -204,10 +204,13 @@ pub struct CommonArgs {
     /// Render output directly instead of opening the browser.
     #[arg(long)]
     pub no_browse: bool,
+    /// Show the complete web page even when a main article is detected.
+    #[arg(long)]
+    pub full_page: bool,
     /// Model for questions in browse mode (default: apple).
     #[arg(short = 'm', long, value_enum)]
     pub model: Option<QueryModel>,
-    /// Files to read.  If - read from standard input instead.
+    /// Files or HTTP(S) pages to read. Use - for standard input.
     #[arg(default_value="-", value_hint = ValueHint::FilePath)]
     pub filenames: Vec<String>,
     /// Disable all colours and other styles.
@@ -222,7 +225,7 @@ pub struct CommonArgs {
     /// `defaults.full_width` in `~/.config/mdcat/config.toml`.
     #[arg(long, conflicts_with = "columns")]
     pub full_width: bool,
-    /// Do not load remote resources like images. Also settable via `defaults.local_only` in
+    /// Disable web browsing and remote resources like images. Also settable via `defaults.local_only` in
     /// `~/.config/mdcat/config.toml`.
     #[arg(short, long = "local")]
     pub local_only: bool,

@@ -169,14 +169,6 @@ impl<'a> CurrentTable<'a> {
         style
     }
 
-    /// Push a plain text fragment using the current inline markup state.
-    pub(super) fn push_text(mut self, text: CowStr<'a>) -> Self {
-        let style = self.effective_style(Style::new());
-        let link = self.span_link.clone();
-        self.current_line_mut().push((style, text, link));
-        self
-    }
-
     /// Push a text fragment with a specific base style (e.g. code or inline HTML).
     pub(super) fn push_styled_text(mut self, text: CowStr<'a>, base: Style) -> Self {
         let style = self.effective_style(base);
@@ -275,6 +267,7 @@ impl<'a> CurrentTable<'a> {
 /// concerns which are manipulated across all states.
 #[derive(Debug)]
 pub struct StateData<'a> {
+    pub(super) text_style: Style,
     /// A list of pending links.
     ///
     /// These are links which we still need to create a reference number for.
@@ -397,6 +390,7 @@ impl<'a> StateData<'a> {
 impl Default for StateData<'_> {
     fn default() -> Self {
         StateData {
+            text_style: Style::new(),
             pending_links: Vec::new(),
             pending_link_definitions: Vec::new(),
             next_link: 1,

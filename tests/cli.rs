@@ -216,6 +216,189 @@ mod cli {
     }
 
     #[test]
+    fn html_shows_static_content_and_accessible_labels() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.html");
+        std::fs::write(
+            &path,
+            r#"<head><style>hidden</style></head>
+            <h1>Light &amp; Shadow</h1>
+            <canvas aria-label="Move the sun."></canvas>
+            <button aria-label="Restart"><svg></svg></button>
+            <kbd>Space</kbd>
+            <img src="decoration.svg" alt="">
+            <a href="sun.svg">Sun</a><script>hidden()</script>"#,
+        )
+        .unwrap();
+        let output = cargo_mdcat()
+            .args(["--no-colour", "--no-pager"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        for expected in [
+            "Light & Shadow",
+            "Move the sun.",
+            "Restart",
+            "⟦Space⟧",
+            "Sun",
+            "sun.svg",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("hidden") && !text.contains("decoration.svg"));
+    }
+
+    #[test]
+    fn html_css_applies_local_styles_and_keeps_plain_output_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.html");
+        std::fs::write(
+            dir.path().join("theme.css"),
+            r#":root { --ink: #123456 }
+               body { color: var(--ink); background: #102030 }
+               .touch { display: none }
+               @media (pointer:coarse) { .touch { display:block } }
+               main .key--primary { font-weight: bold; text-transform: uppercase }
+               #label { color: #fedcba !important }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            r#"<link rel="stylesheet" href="theme.css?v=2">
+               <style>.extra { visibility:hidden } a { font-style:italic }</style>
+               <main><p>Body <span class="key--primary">Jump</span>
+               <a id="label" style="color:red" href="sun.svg">Sun</a></p>
+               <p class="touch">Touch</p><p class="extra">Extra</p>
+               <script>bad()</script><pre>Literal &lt;tag&gt;</pre></main>"#,
+        )
+        .unwrap();
+        for mode in ["--ansi", "--no-colour"] {
+            let output = cargo_mdcat()
+                .current_dir(dir.path())
+                .args(["--no-pager", mode, "index.html"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            for expected in ["Body", "JUMP", "Sun", "sun.svg", "Literal"] {
+                assert!(text.contains(expected), "{text:?}");
+            }
+            for hidden in ["Touch", "Extra", "bad()", "mdcat-s", "mdcat-run"] {
+                assert!(!text.contains(hidden), "{text:?}");
+            }
+            if mode == "--ansi" {
+                for sgr in [
+                    "38;2;18;52;86",
+                    "48;2;16;32;48",
+                    "38;2;254;220;186",
+                    "\x1b[1m",
+                    "\x1b[3m",
+                ] {
+                    assert!(text.contains(sgr), "{sgr} missing in {text:?}");
+                }
+            } else {
+                assert!(!text.contains('\x1b'));
+            }
+        }
+    }
+
+    #[test]
+    fn web_page_follows_redirects_and_applies_mobile_stylesheet() {
+        use std::{io::BufRead, net::TcpListener};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = server.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            for (path, response) in [
+                (
+                    "/news",
+                    "302 Found\r\nLocation: /site/news\r\n\r\nignored body",
+                ),
+                (
+                    "/site/news",
+                    concat!(
+                        "200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+                        "<link rel=stylesheet href=theme.css><span class=desktop>WideContent</span><script>hidden()</script>",
+                        "<table><tr><td><table><tr><td>1.</td><td>",
+                        "<a href='item?id=7&amp;x=2'>Story</a></td></tr></table></td></tr></table>",
+                        "<a href='file:///tmp/private'>Local</a><img src='extra.png' alt='Icon'>",
+                        "<a href='?p=2'>More</a>"
+                    ),
+                ),
+                ("/site/theme.css", "200 OK\r\nContent-Type: text/css\r\n\r\n@media (max-width: 500px){.desktop{display:none}}"),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut lines = std::io::BufReader::new(&socket).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("GET {path} HTTP/1.1")
+                );
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(socket, "HTTP/1.0 {response}").unwrap();
+            }
+        });
+        let result = cargo_mdcat()
+            .env("NO_PROXY", "127.0.0.1")
+            .args(["--no-pager", "--no-colour"])
+            .arg(format!("http://{host}/news"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        worker.join().unwrap();
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(text.contains("1. Story"), "{text}");
+        assert!(
+            text.contains(&format!("http://{host}/site/item?id=7&x=2")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("http://{host}/site/news?p=2")),
+            "{text}"
+        );
+        assert!(text.contains("Icon"));
+        for unwanted in [
+            "file://",
+            "hidden()",
+            "ignored body",
+            "WideContent",
+            "theme.css",
+        ] {
+            assert!(!text.contains(unwanted), "{text}");
+        }
+    }
+
+    #[test]
+    fn local_mode_rejects_web_pages_before_connecting() {
+        let result = run_cargo_mdcat(["--local", "https://example.invalid/news"]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("disabled by --local"));
+    }
+
+    #[test]
+    fn svg_direct_output_without_graphics_preserves_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sun.svg");
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>"#;
+        std::fs::write(&path, source).unwrap();
+        let output = cargo_mdcat()
+            .args(["--no-colour", "--no-pager"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, source.as_bytes());
+    }
+
+    #[test]
     fn tsv_renders_literal_cells_and_keeps_columns_from_ragged_rows() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("audit.TSV");

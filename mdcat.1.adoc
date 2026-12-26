@@ -93,6 +93,33 @@ of Mermaid's own default colours.
 For diagram rendering mdcat uses https://github.com/Latias94/merman[merman], a headless Rust implementation of
 Mermaid.
 
+=== Web browsing
+
+Run `mdcat https://news.ycombinator.com/news` or paste an HTTP(S) URL into the viewer.
+Click links or press kbd:[Tab] to filter by link text or URL, then kbd:[Enter] to open.
+Use kbd:[q] to return. The reader loads static HTML (up to 8 MiB per page), follows
+up to eight HTTP(S) redirects and requests mobile content. The reader evaluates screen
+width rules at 390 CSS pixels and chooses responsive images. It loads up to six stylesheets
+and previews up to 16 figures from the page's origin. Click a figure to open the image
+viewer. Page scripts are disabled.
+
+When mdcat detects a main article it hides surrounding controls and navigation.
+Press kbd:[v] to switch between the article and the full page. Use `--full-page`
+to start with the entire page.
+Web pages cannot open local files. Pass `--local` to disable web browsing.
+
+=== SVG and HTML support
+
+Open an SVG with `mdcat sun.svg`. Click to switch between fitting the window and fitting the width.
+Press kbd:[+] or kbd:[-] to zoom and kbd:[Left] or kbd:[Right] to pan.
+Direct output prints SVG source when terminal graphics are unavailable.
+
+Open `.html` and `.htm` files with `mdcat index.html` to read static content and follow links.
+The reader applies colors, text effects, case and visibility from inline styles, style blocks and
+local CSS files under the HTML file's directory. It skips browser layout, media queries,
+remote stylesheets and JavaScript.
+Use `mdcat index.html:1` or `mdcat sun.svg:1` in browse mode to read the original source.
+
 === Graphviz DOT support
 
 Open a standalone diagram with `mdcat graph.dot`. Both `.dot` and `.gv` files are supported.
@@ -208,7 +235,7 @@ In this case remote images render as hyperlinks.
     Duplicate filenames include directory context in their titles. Hovering over a local
     file link underlines it and shows its path relative to the working directory in
     the footer. Internal section links navigate within the current document.
-    Tab opens a popup listing all local file destinations, capped at 60% of the
+    Tab opens a popup listing file and web destinations, capped at 60% of the
     screen width and height. Arrow keys, j/k, or
     Tab/Shift+Tab selects an entry; Enter or a mouse click opens it. Page Up/Down,
     Home/End, and the mouse wheel navigate the list. A scrollbar appears only when

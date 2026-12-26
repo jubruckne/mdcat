@@ -849,6 +849,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ego-tree"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bd50d24b1b75aa817bb0339cb9f2e0e664bdfab1e160a69a0fda9145b77fab2"
+
+[[package]]
 name = "either"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1242,6 +1248,16 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "htmd"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501a40656eea1339ac031895b1a4b4d4bf89c9411228a3dafe01e3db68c0e593"
+dependencies = [
+ "ego-tree",
+ "html5ever",
+]
 
 [[package]]
 name = "html5ever"
@@ -1894,9 +1910,11 @@ dependencies = [
  "clap",
  "clap_complete",
  "crossterm",
+ "cssparser",
  "curl",
  "foundation-models",
  "half",
+ "htmd",
  "ignore",
  "image",
  "memmap2",
@@ -1919,6 +1937,8 @@ dependencies = [
  "signal-hook 0.4.6",
  "similar 3.2.1",
  "similar-asserts",
+ "simplecss",
+ "svgtypes",
  "syntect",
  "tempfile",
  "terminal-colorsaurus",

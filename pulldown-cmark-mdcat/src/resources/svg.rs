@@ -228,15 +228,22 @@ mod implementation {
     static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
 
     fn parse_svg(svg: &[u8]) -> Result<Tree, RenderSvgError> {
+        parse_svg_with_access(svg, true)
+    }
+
+    fn parse_svg_with_access(svg: &[u8], local_files: bool) -> Result<Tree, RenderSvgError> {
         let fonts = FONTS.get_or_init(|| {
             let mut fontdb = fontdb::Database::new();
             fontdb.load_system_fonts();
             Arc::new(fontdb)
         });
-        let options = usvg::Options {
+        let mut options = usvg::Options {
             fontdb: fonts.clone(),
             ..Default::default()
         };
+        if !local_files {
+            options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        }
         Ok(usvg::Tree::from_data(svg, &options)?)
     }
 
@@ -251,7 +258,15 @@ mod implementation {
     impl SvgImage {
         /// Parse SVG data using the same font configuration as inline SVG images.
         pub fn from_data(svg: &[u8]) -> std::io::Result<Self> {
-            let tree = parse_svg(svg)?;
+            Self::from_tree(parse_svg(svg)?)
+        }
+
+        /// Parse a downloaded SVG without resolving filesystem image references.
+        pub fn from_web_data(svg: &[u8]) -> std::io::Result<Self> {
+            Self::from_tree(parse_svg_with_access(svg, false)?)
+        }
+
+        fn from_tree(tree: Tree) -> std::io::Result<Self> {
             let horizontal_bounds = 0.0..tree.size().width();
             Ok(Self {
                 tree,

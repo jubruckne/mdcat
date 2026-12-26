@@ -365,7 +365,16 @@ pub fn run(
         let mut opened_at = std::time::Instant::now();
         let mut status = String::new();
         let mut zero_match_notice: Option<(std::time::Instant, String)> = None;
-        let mut pending_anchor = initial_line.map(|line| (format!("L{line}"), true));
+        let mut pending_anchor =
+            initial_line
+                .map(|line| (format!("L{line}"), true))
+                .or_else(|| {
+                    document
+                        .environment
+                        .base_url
+                        .fragment()
+                        .map(|anchor| (anchor.to_owned(), false))
+                });
         let mut highlighted_source_line: Option<usize> = None;
         let mut highlighted_row: Option<usize> = None;
         let mut search = Search::default();
@@ -373,6 +382,7 @@ pub fn run(
         let mut grep_snapshot = None;
         let mut grep_deadline: Option<std::time::Instant> = None;
         let mut raster_picker = None;
+        let mut web_picker = None;
         let mut svg_picker = None;
         let mut image_state: Option<crate::image_view::ImageView> = None;
         let mut pending_event = None;
@@ -642,6 +652,22 @@ pub fn run(
                             .is_empty()
                             .then_some((&mut highlights, reload)),
                     )?;
+                }
+                if let Some(web) = &document.web {
+                    web.layout(
+                        &document.input,
+                        &mut text,
+                        &mut links,
+                        &mut table_bounds,
+                        &mut table_rows,
+                        width,
+                    );
+                    if web.has_images() {
+                        web_picker.get_or_insert_with(|| {
+                            pulldown_cmark_mdcat::ratatui::detect_image_picker()
+                                .unwrap_or_else(|_| Picker::halfblocks())
+                        });
+                    }
                 }
                 markdown_table_bounds = table_bounds
                     .iter()
@@ -1175,6 +1201,9 @@ pub fn run(
                     view.draw(frame, source, picker, area, scroll);
                 }
 
+                if let (Some(web), Some(picker)) = (&document.web, &web_picker) {
+                    web.draw(frame, picker, table_body_area, table_body_scroll);
+                }
                 let picker_target = link_picker.as_ref().and_then(LinkPicker::selected_target);
                 let picker_link = picker_target.as_deref().and_then(|target| {
                     links
@@ -1310,6 +1339,12 @@ pub fn run(
                         " Formatted view · Ctrl+O: original · Tab: links · Ctrl+F: find "
                     } else if document.can_format() {
                         " Original source · Ctrl+O: format · Ctrl+F: find "
+                    } else if let Some(web) = &document.web {
+                        match web.mode {
+                            Some(mdcat::ArticleView::Article) => " Article · v: full page · Tab: links · Ctrl+F: find ",
+                            Some(mdcat::ArticleView::Full) => " Full page · v: article · Tab: links · Ctrl+F: find ",
+                            None => " Tab: links · Ctrl+F: find ",
+                        }
                     } else if document.path.is_file() && document.image.is_none() {
                         " Ctrl+F: search "
                     } else {
@@ -2548,6 +2583,27 @@ pub fn run(
                     KeyCode::PageUp | KeyCode::Char('b') => {
                         scroll = scroll.saturating_sub(height.max(1))
                     }
+                    KeyCode::Char('v')
+                        if document.web.as_ref().is_some_and(|web| web.mode.is_some()) =>
+                    {
+                        let web = document.web.as_mut().unwrap();
+                        let full_page = web.mode == Some(mdcat::ArticleView::Article);
+                        (document.input, web.mode) = mdcat::web_input(
+                            &mut web.assets,
+                            &document.source,
+                            mdcat::RenderOptions {
+                                full_page,
+                                ..options
+                            },
+                        )?;
+                        scroll = 0;
+                        rendered_width = None;
+                        selected = None;
+                        search = Search::default();
+                        selection = crate::text_selection::Selection::default();
+                        table_sorts.clear();
+                        status.clear();
+                    }
                     KeyCode::Home | KeyCode::Char('g') => scroll = 0,
                     KeyCode::End | KeyCode::Char('G') => {
                         if let Some(view) = document.parquet.as_mut() {
@@ -2861,7 +2917,8 @@ pub fn run(
                                     mouse.column,
                                     mouse.row,
                                 )
-                                .map(|link| link.target.clone());
+                                .map(|link| link.target.clone())
+                                .or_else(|| document.web.as_ref()?.hit(mouse.column, mouse.row, table_body_area, table_body_scroll));
                             }
                             if open_target.is_none() && folded.is_none() && mouse.modifiers.is_empty() {
                                 let point = crate::text_selection::Point::at(
@@ -2988,10 +3045,12 @@ pub fn run(
                     .original_view
                     .take()
                     .map(|(doc, position, selection)| (*doc, position, selection))
-                    .or_else(|| history.pop().map(|(doc, position, selection, opened)| {
-                        opened_at = opened;
-                        (doc, position, selection)
-                    }));
+                    .or_else(|| {
+                        history.pop().map(|(doc, position, selection, opened)| {
+                            opened_at = opened;
+                            (doc, position, selection)
+                        })
+                    });
                 if let Some((previous, position, selection)) = previous {
                     grep_input = None;
                     grep_snapshot = None;
@@ -3017,6 +3076,14 @@ pub fn run(
                 }
             }
             if let Some(target) = open_target {
+                if document.is_web()
+                    && !pasted_path
+                    && !open_directory_all
+                    && !document.can_open(&target)
+                {
+                    status = " Only HTTP and HTTPS links are available on web pages ".into();
+                    continue;
+                }
                 if let Some(tensor) = document.tensor.as_mut() {
                     tensor.clear_hover();
                 }
@@ -3087,10 +3154,11 @@ pub fn run(
                         .fragment()
                         .filter(|fragment| !fragment.is_empty())
                         .map(|fragment| (fragment.to_owned(), find_query.is_none()));
-                    if pending_anchor
-                        .as_ref()
-                        .and_then(|(anchor, _)| crate::navigation::source_line(anchor))
-                        .is_some()
+                    if !document.is_web()
+                        && pending_anchor
+                            .as_ref()
+                            .and_then(|(anchor, _)| crate::navigation::source_line(anchor))
+                            .is_some()
                     {
                         document.show_source(options);
                     }
@@ -3105,6 +3173,24 @@ pub fn run(
                     continue;
                 }
                 let result = (|| -> Result<_> {
+                    if open_directory_all && document.is_web() {
+                        return Ok((
+                            crate::navigation::Document::load(working_directory.clone(), options)?,
+                            None,
+                        ));
+                    }
+                    if let Some(url) = mdcat::resources::web_url(&target) {
+                        if document
+                            .web
+                            .as_ref()
+                            .is_some_and(|web| web.is_image(&target))
+                        {
+                            return Ok((document.open_figure(url)?, None));
+                        }
+                        let next = crate::navigation::Document::load_web(url, options)?;
+                        let anchor = next.environment.base_url.fragment().map(str::to_owned);
+                        return Ok((next, anchor));
+                    }
                     if pasted_path {
                         let (next, line) =
                             crate::navigation::Document::load_pasted_argument(&target, options)?;
@@ -4231,10 +4317,54 @@ impl LinkPicker {
             .map(|target| {
                 document
                     .link_label(target)
-                    .expect("picker targets can be opened locally")
+                    .expect("picker targets can be opened")
             })
             .collect();
-        let rows = crate::link_tree::grouped_rows(&labels);
+        let rows = if document.is_web() {
+            // Keep page order and make the visible link text searchable, even
+            // when multiple labels (for instance age and comments) share a URL.
+            let mut names = std::collections::HashMap::<String, Vec<String>>::new();
+            let mut active = None;
+            let mut name = String::new();
+            for event in Parser::new_ext(&document.input, markdown_options(false)) {
+                match event {
+                    MarkdownEvent::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                        active = document.environment.base_url.join(&dest_url).ok();
+                        name.clear();
+                    }
+                    MarkdownEvent::Text(text) | MarkdownEvent::Code(text) if active.is_some() => {
+                        name.push_str(&text);
+                    }
+                    MarkdownEvent::End(TagEnd::Link | TagEnd::Image) => {
+                        if let Some(url) = active.take() {
+                            let entries = names.entry(url.to_string()).or_default();
+                            if !name.is_empty() && !entries.contains(&name) {
+                                entries.push(std::mem::take(&mut name));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            labels
+                .into_iter()
+                .enumerate()
+                .map(|(index, url)| {
+                    let label = match names.get(&url) {
+                        Some(names) if !names.is_empty() => {
+                            format!("{} · {url}", names.join(" / "))
+                        }
+                        _ => url,
+                    };
+                    crate::link_tree::PickerRow {
+                        label,
+                        target: Some(index),
+                    }
+                })
+                .collect()
+        } else {
+            crate::link_tree::grouped_rows(&labels)
+        };
         let file_rows = rows
             .iter()
             .enumerate()
@@ -4677,7 +4807,9 @@ impl LinkPicker {
         // The renderer includes the local hostname; picker URLs may omit it.
         // Keep fragments in the identity so distinct source-line links stay distinct.
         let identity = |target: &str| {
-            if crate::git_links::commit_id(target).is_some() {
+            if crate::git_links::commit_id(target).is_some()
+                || mdcat::resources::web_url(target).is_some()
+            {
                 return Some((std::path::PathBuf::from(target), None));
             }
             let path = document.destination(target).ok()?;
@@ -4993,6 +5125,14 @@ fn is_current_document_link(document: &crate::navigation::Document, target: &str
     if target.starts_with('#') {
         return true;
     }
+    if document.is_web() {
+        let mut base = document.environment.base_url.clone();
+        base.set_fragment(None);
+        return mdcat::resources::web_url(target).is_some_and(|mut url| {
+            url.set_fragment(None);
+            url == base
+        });
+    }
     let Ok(path) = document.destination(target) else {
         return false;
     };
@@ -5011,6 +5151,9 @@ fn hover_path(
 ) -> Option<String> {
     if let Some(id) = crate::git_links::commit_id(target) {
         return Some(format!(" Git commit {id} "));
+    }
+    if mdcat::resources::web_url(target).is_some() {
+        return Some(format!(" {target} "));
     }
     let path = document.destination(target).ok()?;
     let mut label = relative_path_label(&path, cwd);
@@ -5690,6 +5833,11 @@ fn render_document_with_selection_metadata(
     Text<'static>,
     Vec<pulldown_cmark_mdcat::ratatui::LinkRegion>,
 )> {
+    let resources = if document.is_web() {
+        &pulldown_cmark_mdcat::resources::NoopResourceHandler
+    } else {
+        resources
+    };
     table_bounds.clear();
     table_rows.clear();
     if let Some(rows) = &mut source_rows {
@@ -6054,6 +6202,10 @@ fn discover_file_links(
     Text<'static>,
     Vec<pulldown_cmark_mdcat::ratatui::LinkRegion>,
 ) {
+    if document.is_web() {
+        links.retain(|link| document.can_open(&link.target));
+        return (text, links);
+    }
     links.sort_by_key(|link| link.line);
     let mut remaining = links.as_slice();
     let mut discovered = Vec::new();
@@ -6168,12 +6320,13 @@ fn anchor_line_with_table_width(
         options,
         table_width,
     )?;
+    let line = prefix
+        .lines
+        .iter()
+        .rposition(|line| line.width() > 0)
+        .map_or(0, |line| line + 2);
     Ok(Some(
-        prefix
-            .lines
-            .iter()
-            .rposition(|line| line.width() > 0)
-            .map_or(0, |line| line + 2),
+        document.web.as_ref().map_or(line, |web| web.offset(line)),
     ))
 }
 
@@ -6297,6 +6450,9 @@ fn available_file_links(
         .map(|event| resolve_fragment(event, document))
     {
         let url = match event {
+            MarkdownEvent::Start(Tag::Image { dest_url, .. }) if document.web.is_some() => {
+                url::Url::parse(&dest_url).ok()
+            }
             MarkdownEvent::Start(Tag::Link { dest_url, .. }) => {
                 depth += 1;
                 url::Url::parse(&dest_url)
@@ -9086,6 +9242,41 @@ mod tests {
                 .is_some()
         );
         assert_eq!(section_path_label("plan.md#L12", &document), None);
+    }
+
+    #[test]
+    fn web_picker_filters_by_text_and_excludes_local_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut document = crate::navigation::Document::from_source(
+            dir.path().join("page.md"),
+            "[Age](item?id=7) [Comments](item?id=7) [More](?p=2) [Local](file:///tmp/x)".into(),
+            Default::default(),
+        )
+        .unwrap();
+        document.environment.base_url = url::Url::parse("https://example.org/news").unwrap();
+        let targets = available_links(&document, Default::default());
+        assert_eq!(
+            targets,
+            [
+                "https://example.org/item?id=7",
+                "https://example.org/news?p=2"
+            ]
+        );
+        assert!(is_current_document_link(
+            &document,
+            "https://example.org/news#heading"
+        ));
+        assert!(!is_current_document_link(&document, &targets[1]));
+        assert!(!document.can_open("mdcat-history:"));
+        assert!(document.destination("file:///tmp/x").is_err());
+        let mut picker = LinkPicker::new(targets, &document, None);
+        for ch in "comments".chars() {
+            picker.edit_filter(Some(ch));
+        }
+        assert_eq!(
+            picker.selected_target().as_deref(),
+            Some("https://example.org/item?id=7")
+        );
     }
 
     #[test]

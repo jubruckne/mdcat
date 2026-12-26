@@ -133,9 +133,24 @@ clicking and dragging when it overflows. `d` opens the current diff at full widt
 Narrow windows show the file list alone; Enter opens files and `d` opens diffs.
 Directories outside Git repositories retain the ordinary directory browser.
 
+Open a web page with `mdcat https://news.ycombinator.com/news`, or paste an HTTP(S) URL
+into the viewer. Click a link, or press Tab, type part of its text or URL, and press Enter.
+Press `q` to return to the previous page. Use `--no-browse` for direct output.
+The static reader requests mobile content, follows redirects and evaluates screen
+width rules at 390 CSS pixels. It selects responsive images from `picture` and
+`srcset`. It loads up to six same-origin stylesheets and previews up to 16
+same-origin figures as you scroll. Click a figure to zoom or pan. Images from
+other origins use their alt text. The reader does not run JavaScript.
+
+When a headline and substantial paragraphs identify an article, mdcat focuses on
+the story and omits navigation, share controls and related links. Press `v` to
+switch between article and full page, or start with `mdcat --full-page URL`.
+Listing pages normally keep their navigation.
+Web pages cannot open local files. Use `--local` to disable web browsing.
+
 Click a local file link to open it in a fixed window above the current document.
 Internal section links jump within the current document.
-Press Tab to open a popup listing all local file destinations in the document.
+Press Tab to open a popup listing file and web destinations in the document.
 The popup uses at most 60% of the screen width and height.
 Select with arrow keys, j/k, or Tab/Shift+Tab, then press Enter; clicking an entry also
 opens it. Directory prefixes shared by at least three links appear once as bold
@@ -209,6 +224,20 @@ Click the image to expand it to the full inner width; click again to return to t
 Tall expanded images scroll vertically. Browse mode uses terminal graphics when available and
 colored character cells as a fallback. In normal mode,
 image files use the terminal's configured image protocol and fit within half of its width and height.
+
+Open an SVG with `mdcat sun.svg`. Click to switch between fitting the window and fitting the
+width. Use `+` and `-` to zoom and Left/Right to pan. Direct output prints the SVG source
+when terminal graphics are unavailable.
+
+Open `.html` and `.htm` files with `mdcat index.html` to read static text, follow links,
+and browse headings, lists, and tables. The reader includes accessible labels for buttons
+and canvases. It reads inline styles, `<style>` blocks and linked `.css` files in the HTML
+file’s directory or subdirectories. It supports text and background colors, bold, italic,
+underline, strikethrough, uppercase and lowercase, simple CSS variables and hidden content.
+Browser layout, media queries, remote stylesheets and JavaScript are skipped.
+Use `mdcat index.html:1` or
+`mdcat sun.svg:1` to read the original source.
+
 Open a standalone Graphviz DOT diagram with `mdcat /tmp/graph.dot`. Both `.dot` and `.gv`
 files work directly and from local links. Click the diagram to toggle fit-to-window and fit-to-width.
 Use `+` and `-` to zoom further and Left/Right to pan a zoomed diagram.

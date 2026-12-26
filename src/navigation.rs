@@ -1,4 +1,4 @@
-//! Local document loading and destination resolution for the built-in viewer.
+//! Document loading and destination resolution for the built-in viewer.
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,7 @@ pub struct Document {
     unformatted_input: Option<String>,
     formatted_input: Option<String>,
     literal_source: bool,
+    pub web: Option<Box<crate::web_view::WebView>>,
     pub environment: Environment,
     pub language: Option<String>,
     pub json: Option<crate::json_view::JsonView>,
@@ -63,6 +64,8 @@ pub(crate) fn source_language(extension: &str) -> &str {
         "py" => "python",
         "jsonl" | "ndjson" => "json",
         "gv" => "dot",
+        "svg" => "xml",
+        "htm" => "html",
         "txt" | "log" | "tsv" => "",
         other => other,
     }
@@ -118,6 +121,9 @@ impl Document {
         directory: &std::path::Path,
         home: Option<&std::path::Path>,
     ) -> Result<(Self, Option<usize>)> {
+        if let Some(url) = mdcat::resources::web_url(reference) {
+            return Ok((Self::load_web(url, options)?, None));
+        }
         let resolve = |path: &str| match (home, path.strip_prefix("~/")) {
             (Some(home), Some(rest)) => home.join(rest),
             (Some(home), None) if path == "~" => home.to_path_buf(),
@@ -174,6 +180,14 @@ impl Document {
                 .with_context(|| format!("Failed to load diagram {}", document.path.display()))?;
             image.trim_horizontal_margins("graph0", 4.0);
             document.image = Some(crate::image_view::ImageSource::Svg(image));
+        } else if mdcat::is_svg_path(&document.path) {
+            let image =
+                pulldown_cmark_mdcat::resources::SvgImage::from_data(document.source.as_bytes())
+                    .with_context(|| format!("Failed to load SVG {}", document.path.display()))?;
+            document.image = Some(crate::image_view::ImageSource::Svg(image));
+        } else if mdcat::is_html_path(&document.path) {
+            document.input = mdcat::html_input(&document.path, &document.source, options)?;
+            document.language = None;
         } else if mdcat::tsv::is_tsv_path(&document.path) {
             document.language = None;
             document.input.clone_from(&document.source);
@@ -243,6 +257,7 @@ impl Document {
                 unformatted_input: None,
                 formatted_input: None,
                 literal_source: false,
+                web: None,
                 blame: None,
                 file_history: None,
                 tensor: None,
@@ -408,6 +423,7 @@ impl Document {
             unformatted_input,
             formatted_input: None,
             literal_source: false,
+            web: None,
             blame: None,
             file_history: None,
             tensor: None,
@@ -605,11 +621,64 @@ impl Document {
             .ancestors()
             .find(|dir| dir.join(".git").exists())
             .map(PathBuf::from);
+        Ok(Self::reader(
+            path,
+            input,
+            environment,
+            project_root,
+            is_directory,
+            is_build_view,
+        ))
+    }
+
+    pub fn is_web(&self) -> bool {
+        matches!(self.environment.base_url.scheme(), "http" | "https")
+    }
+
+    pub fn open_figure(&self, url: Url) -> Result<Self> {
+        let image = crate::web_view::load_image(&self.environment.base_url, &url)?;
+        let mut doc = Self::reader(
+            PathBuf::from(url.as_str()),
+            String::new(),
+            Environment::for_localhost(url.clone())?,
+            None,
+            false,
+            false,
+        );
+        doc.title = Some(url.to_string());
+        doc.image = Some(image);
+        Ok(doc)
+    }
+
+    pub fn load_web(url: Url, options: mdcat::RenderOptions) -> Result<Self> {
+        let page = mdcat::resources::load_page(url, options)?;
+        let title = page.url.to_string();
+        let environment = Environment::for_localhost(page.url)?;
+        let mut document =
+            Self::reader(PathBuf::new(), page.input, environment, None, false, false);
+        document.title = Some(title);
+        document.web = Some(Box::new(crate::web_view::WebView::new(
+            page.assets,
+            page.article_view,
+        )));
+        document.source = page.source;
+        Ok(document)
+    }
+
+    fn reader(
+        path: PathBuf,
+        input: String,
+        environment: Environment,
+        project_root: Option<PathBuf>,
+        is_directory: bool,
+        is_build_view: bool,
+    ) -> Self {
         let commits = crate::git_links::GitLinks::new(project_root.clone());
-        Ok(Self {
+        Self {
             unformatted_input: None,
             formatted_input: None,
             literal_source: false,
+            web: None,
             blame: None,
             file_history: None,
             tensor: None,
@@ -633,7 +702,7 @@ impl Document {
             file_changes: None,
             project_root,
             commits,
-        })
+        }
     }
 
     pub fn open_directory_diff(&self) -> Result<Self> {
@@ -754,6 +823,7 @@ impl Document {
             unformatted_input: None,
             formatted_input: None,
             literal_source: false,
+            web: None,
             environment: self.environment.clone(),
             language: Some(self.language.clone().unwrap_or_else(|| "md".into())),
             json: None,
@@ -785,6 +855,12 @@ impl Document {
     }
 
     pub fn can_open(&self, target: &str) -> bool {
+        if mdcat::resources::web_url(target).is_some() {
+            return true;
+        }
+        if self.is_web() {
+            return false;
+        }
         target
             .strip_prefix("mdcat-tensor:")
             .or_else(|| target.strip_prefix("mdcat-embedded:"))
@@ -881,6 +957,7 @@ impl Document {
             unformatted_input: None,
             formatted_input: None,
             literal_source: false,
+            web: None,
             blame: None,
             file_history: None,
             tensor: None,
@@ -907,6 +984,9 @@ impl Document {
     /// Recognize existing local file paths written as inline code in project reports.
     /// Document-relative paths take precedence over repository-relative references.
     pub fn code_link(&self, reference: &str) -> Option<Url> {
+        if self.is_web() {
+            return None;
+        }
         let (filename, fragment) = reference
             .split_once('#')
             .map_or((reference, None), |(path, fragment)| (path, Some(fragment)));
@@ -956,7 +1036,14 @@ impl Document {
         self.json = None;
         self.diff = None;
         if self.language.is_none() {
-            self.language = Some(if self.is_tsv_table() { "" } else { "md" }.into());
+            let language = if self.is_tsv_table() {
+                ""
+            } else if mdcat::is_html_path(&self.path) {
+                "html"
+            } else {
+                "md"
+            };
+            self.language = Some(language.into());
             self.input = options.tabs.map_or_else(
                 || self.source.clone(),
                 |width| expand_tabs(&self.source, width).into_owned(),
@@ -967,6 +1054,8 @@ impl Document {
     pub(crate) fn shows_working_tree_status(&self) -> bool {
         self.project_root.is_some()
             && self.file_changes.is_some()
+            // Converted HTML rows do not correspond to lines in the source.
+            && (self.literal_source || !mdcat::is_html_path(&self.path))
             && self.language.as_deref() != Some("mermaid")
             && self.diff.is_none()
             && self.blame.is_none()
@@ -1099,6 +1188,9 @@ impl Document {
     }
 
     pub fn destination(&self, target: &str) -> Result<PathBuf> {
+        if self.is_web() {
+            bail!("Web pages cannot open local files");
+        }
         let mut url = self.environment.base_url.join(target)?;
         if url.scheme() != "file" {
             bail!("Only local file links can be opened in this viewer");
@@ -1120,6 +1212,9 @@ impl Document {
     }
 
     pub fn link_label(&self, target: &str) -> Result<String> {
+        if mdcat::resources::web_url(target).is_some() {
+            return Ok(target.to_owned());
+        }
         if let Some(signature) = self
             .disassembly
             .as_ref()
@@ -1158,6 +1253,9 @@ impl Document {
     }
 
     pub fn file_url(&self) -> Result<Url> {
+        if self.is_web() {
+            return Ok(self.environment.base_url.clone());
+        }
         Url::from_file_path(&self.path).map_err(|_| anyhow::anyhow!("Invalid document path"))
     }
 }
@@ -1521,6 +1619,44 @@ mod tests {
             error.to_string(),
             format!("No such file or directory: {reference}")
         );
+    }
+
+    #[test]
+    fn standalone_svg_keeps_the_view_box_and_supports_source_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sun.SVG");
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-20 -20 40 40">
+<circle r="10" fill="red"/>
+</svg>"#;
+        std::fs::write(&path, source).unwrap();
+        let document = Document::load(path.clone(), Default::default()).unwrap();
+        let Some(crate::image_view::ImageSource::Svg(svg)) = document.image else {
+            panic!("expected SVG image");
+        };
+        assert_eq!(svg.dimensions(), (40.0, 40.0));
+        let (document, line) =
+            Document::load_argument(&format!("{}:2", path.display()), Default::default()).unwrap();
+        assert_eq!(line, Some(2));
+        assert!(document.image.is_none());
+        assert_eq!(document.language.as_deref(), Some("xml"));
+        assert_eq!(document.input, source);
+    }
+
+    #[test]
+    fn html_reader_preserves_links_and_original_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.HTM");
+        let source = r#"<h1>Light &amp; Shadow</h1>
+<a href="sun.svg">Sun</a><script>hidden()</script>"#;
+        std::fs::write(&path, source).unwrap();
+        let mut document = Document::load(path, Default::default()).unwrap();
+        assert!(document.language.is_none());
+        assert!(document.input.starts_with("# Light"), "{}", document.input);
+        assert!(document.input.contains("[Sun](sun.svg)"));
+        assert!(!document.input.contains("hidden"));
+        document.show_source(Default::default());
+        assert_eq!(document.input, source);
+        assert_eq!(document.language.as_deref(), Some("html"));
     }
 
     #[test]

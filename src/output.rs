@@ -217,7 +217,10 @@ pub fn should_auto_paginate(filenames: &[String], rows: u16) -> bool {
     let mut lines = 0;
     for filename in filenames {
         let path = std::path::Path::new(filename);
-        if crate::is_image_path(path) || crate::graphviz::is_dot_path(path) {
+        if crate::is_image_path(path)
+            || crate::is_svg_path(path)
+            || crate::graphviz::is_dot_path(path)
+        {
             continue;
         }
         if filename == "-" || !std::fs::metadata(filename).is_ok_and(|m| m.is_file()) {

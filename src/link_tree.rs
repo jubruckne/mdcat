@@ -111,6 +111,10 @@ fn append_rows(items: &[Item], indent: &str, root: bool, rows: &mut Vec<PickerRo
 pub fn grouped_rows(labels: &[String]) -> Vec<PickerRow> {
     let mut root = Node::default();
     for (target, label) in labels.iter().enumerate() {
+        if mdcat::resources::web_url(label).is_some() {
+            root.insert(&[], label, target);
+            continue;
+        }
         // A heading fragment may contain slashes; it is part of the file label.
         let path_end = label.find('#').unwrap_or(label.len());
         let directory_end = label[..path_end].rfind('/').map_or(0, |index| index + 1);

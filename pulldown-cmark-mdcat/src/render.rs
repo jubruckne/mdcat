@@ -46,6 +46,43 @@ use crate::terminal::capabilities::{
 use crate::terminal::osc::{clear_link, set_link_url};
 pub use data::StateData;
 
+// Reader spans contain two seven-digit RGB values (0x1000000 means
+// unspecified) and one byte of text effect flags.
+pub(crate) fn reader_style(tag: &str) -> Option<Style> {
+    if tag == "</mdcat-s>" {
+        return Some(Style::new());
+    }
+    let value = tag.strip_prefix(r#"<mdcat-s v=""#)?.strip_suffix(r#"">"#)?;
+    if value.len() != 16 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let color = |hex: &str| {
+        let rgb = u32::from_str_radix(hex, 16).ok()?;
+        let [high, r, g, b] = rgb.to_be_bytes();
+        (high == 0).then(|| anstyle::RgbColor(r, g, b).into())
+    };
+    let flags = u8::from_str_radix(&value[14..], 16).ok()?;
+    let mut style = Style::new()
+        .fg_color(color(&value[..7]))
+        .bg_color(color(&value[7..14]));
+    if flags & 1 != 0 {
+        style = style.bold();
+    }
+    if flags & 2 != 0 {
+        style = style.italic();
+    }
+    if flags & 4 != 0 {
+        style = style.underline();
+    }
+    if flags & 8 != 0 {
+        style = style.strikethrough();
+    }
+    if flags & 16 != 0 {
+        style = style.dimmed();
+    }
+    Some(style)
+}
+
 fn alert_style_and_label(kind: BlockQuoteKind, theme: &Theme) -> (Style, &str) {
     match kind {
         BlockQuoteKind::Note => (theme.alert_note_style, theme.alert_note_label.as_str()),
@@ -164,6 +201,11 @@ pub fn write_event<'a, W: Write>(
     use self::StackedState::*;
     use State::*;
 
+    if let InlineHtml(tag) = &event {
+        if let Some(text_style) = reader_style(tag) {
+            return Ok(StateAndData(state, StateData { text_style, ..data }));
+        }
+    }
     event!(Level::TRACE, event = ?event, "rendering");
     match (state, event) {
         // Top level items
@@ -1362,7 +1404,7 @@ pub fn write_event<'a, W: Write>(
             let current_line = write_styled_and_wrapped(
                 writer,
                 &settings.terminal_capabilities,
-                &attrs.style,
+                &data.text_style.on_top_of(&attrs.style),
                 settings.terminal_size.columns,
                 attrs.indent,
                 data.current_line,
@@ -1379,7 +1421,12 @@ pub fn write_event<'a, W: Write>(
         }
         // Inline blocks don't wrap
         (Stacked(stack, Inline(InlineBlock, attrs)), Text(text)) => {
-            write_styled(writer, &settings.terminal_capabilities, &attrs.style, text)?;
+            write_styled(
+                writer,
+                &settings.terminal_capabilities,
+                &data.text_style.on_top_of(&attrs.style),
+                text,
+            )?;
             Ok(stack.current(Inline(InlineBlock, attrs)).and_data(data))
         }
         (Stacked(stack, Inline(state, attrs)), Text(text)) => {
@@ -1392,7 +1439,7 @@ pub fn write_event<'a, W: Write>(
             let current_line = write_styled_and_wrapped(
                 writer,
                 &settings.terminal_capabilities,
-                &attrs.style,
+                &data.text_style.on_top_of(&attrs.style),
                 settings.terminal_size.columns,
                 attrs.indent,
                 data.current_line,
@@ -1512,16 +1559,21 @@ pub fn write_event<'a, W: Write>(
                     stack.pop().and_data(data).ok()
                 }
                 _ => {
-                    let (data, index) = data.add_link_reference(
+                    let (mut data, index) = data.add_link_reference(
                         link.dest_url,
                         link.title,
                         settings.theme.link_style,
                     );
+                    let reference = format!("[{index}]");
+                    data.current_line.length = data
+                        .current_line
+                        .length
+                        .saturating_add(reference.len() as u16);
                     write_styled(
                         writer,
                         &settings.terminal_capabilities,
                         &settings.theme.link_style.on_top_of(&attrs.style),
-                        format!("[{index}]"),
+                        reference,
                     )?;
                     stack.pop().and_data(data).ok()
                 }
@@ -1681,7 +1733,7 @@ pub fn write_event<'a, W: Write>(
             Stacked(stack, TableBlock(attrs)).and_data(data).ok()
         }
         (Stacked(stack, TableBlock(attrs)), Text(text)) => {
-            let current_table = data.current_table.push_text(text);
+            let current_table = data.current_table.push_styled_text(text, data.text_style);
             let data = StateData {
                 current_table,
                 ..data

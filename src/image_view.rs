@@ -40,8 +40,12 @@ impl ImageView {
         }
     }
 
+    pub fn contains(&self, x: u16, y: u16) -> bool {
+        self.hit_area.contains((x, y).into())
+    }
+
     pub fn toggle_at(&mut self, x: u16, y: u16) -> bool {
-        if !self.hit_area.contains((x, y).into()) {
+        if !self.contains(x, y) {
             return false;
         }
         self.expanded = !self.expanded;
