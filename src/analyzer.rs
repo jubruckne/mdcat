@@ -381,6 +381,7 @@ pub fn run(
         let mut grep_input: Option<Search> = None;
         let mut grep_snapshot = None;
         let mut grep_deadline: Option<std::time::Instant> = None;
+        let mut movie: Option<crate::movie::Player> = None;
         let mut raster_picker = None;
         let mut web_picker = None;
         let mut svg_picker = None;
@@ -404,6 +405,9 @@ pub fn run(
                 }
                 if matches!(event, Event::FocusGained) {
                     focused = true;
+                    if let Some(player) = &mut movie {
+                        player.resume();
+                    }
                     check_file = true;
                     refresh_directories_on_focus(&mut document, &mut history);
                 }
@@ -460,16 +464,26 @@ pub fn run(
                 .max(1);
             let table_width = width;
             let height = usize::from(area.height.saturating_sub(2));
-            let (image_height, image_picker) = if let Some(image) = &document.image {
+            let image_source = document.image.as_ref().or_else(|| {
+                document.directory_view.as_ref()?.image_source(area)
+            });
+            let movie_target = if document.movie {
+                Some((document.path.as_path(), area, false))
+            } else {
+                document.directory_view.as_ref()
+                    .and_then(|view| view.movie_preview(area))
+                    .map(|(path, pane)| (path, pane, true))
+            };
+            let image_picker = (image_source.is_some() || movie_target.is_some()).then(|| {
                 // Diagram frames compress well. Keep the regular picker for photographs,
                 // where deflating each viewport can cost more than sending it directly.
-                let kitty_compression = matches!(image, crate::image_view::ImageSource::Svg(_));
+                let kitty_compression = matches!(image_source, Some(crate::image_view::ImageSource::Svg(_)));
                 let picker = if kitty_compression {
                     &mut svg_picker
                 } else {
                     &mut raster_picker
                 };
-                let picker = picker.get_or_insert_with(|| {
+                &*picker.get_or_insert_with(|| {
                     pulldown_cmark_mdcat::ratatui::detect_image_picker_with_options(
                         QueryStdioOptions {
                             kitty_compression,
@@ -477,20 +491,20 @@ pub fn run(
                         },
                     )
                     .unwrap_or_else(|_| Picker::halfblocks())
-                });
+                })
+            });
+            crate::movie::Player::update(&mut movie, movie_target, image_picker);
+            let image_height = if let (Some(image), Some(picker)) = (&document.image, image_picker) {
                 if image_state
                     .as_ref()
                     .is_none_or(|view| view.path != document.path)
                 {
                     image_state = Some(crate::image_view::ImageView::new(document.path.clone()));
                 }
-                (
-                    Some(image_state.as_mut().unwrap().layout(image, picker, area)),
-                    Some(&*picker),
-                )
+                Some(image_state.as_mut().unwrap().layout(image, picker, area))
             } else {
                 image_state = None;
-                (None, None)
+                None
             };
             if let Some(view) = document.directory_view.as_mut() {
                 if view.height != height {
@@ -1093,6 +1107,7 @@ pub fn run(
                 .as_ref()
                 .map(|view| view.coordinates())
                 .or_else(|| document.hex.as_ref().map(|view| view.position()))
+                .or_else(|| movie.as_ref().filter(|_| document.movie).map(|p| p.position()))
                 .unwrap_or_else(|| {
                     let more = if document.parquet.as_ref().is_some_and(|v| v.has_more()) { "+" } else { "" };
                     format!("{} / {}{more}", (scroll + 1).min(content_height), content_height)
@@ -1195,10 +1210,14 @@ pub fn run(
                     draw_file_changes(frame, table_body_area, table_body_scroll, rows, !no_colour, settings.theme.is_dark);
                 }
 
-                if let (Some(view), Some(picker), Some(source)) =
+                if let Some(player) = &movie {
+                    player.draw(frame);
+                } else if let (Some(view), Some(picker), Some(source)) =
                     (image_state.as_mut(), image_picker, document.image.as_ref())
                 {
                     view.draw(frame, source, picker, area, scroll);
+                } else if let (Some(view), Some(picker)) = (&document.directory_view, image_picker) {
+                    view.draw_image(frame, area, picker);
                 }
 
                 if let (Some(web), Some(picker)) = (&document.web, &web_picker) {
@@ -1311,6 +1330,7 @@ pub fn run(
                 let hint_width = draw_indexing_progress(frame, area, hint_width, indexing_status.as_deref());
                 let search_footer = grep_input.as_ref().map(|input| input.prompt(" Grep: ", usize::from(hint_width)));
                 let directory_footer = document.directory_view.as_ref().map(|view| view.footer());
+                let movie_footer = movie.as_ref().filter(|_| document.movie).map(|p| p.footer());
                 let tensor_footer = document.tensor.as_ref().map(|view| view.footer());
                 let hint = if let Some((hint, _)) = search_footer.as_ref() {
                     hint.as_str()
@@ -1319,7 +1339,7 @@ pub fn run(
                 } else if let Some(path) = hovered_path.as_deref() {
                     path
                 } else if status.is_empty() {
-                    if let Some(footer) = tensor_footer.as_deref() {
+                    if let Some(footer) = movie_footer.as_deref().or(tensor_footer.as_deref()) {
                         footer
                     } else if directory_footer.is_some() {
                         ""
@@ -1484,7 +1504,9 @@ pub fn run(
                     picker.draw(frame, bounds, no_colour, background);
                 }
             })?;
-            let refresh_ms = if highlights.pending()
+            let refresh_ms = if movie.as_ref().is_some_and(|p| p.playing()) {
+                25
+            } else if highlights.pending()
                 || link_picker
                     .as_ref()
                     .is_some_and(|picker| picker.targets.is_empty())
@@ -1852,6 +1874,9 @@ pub fn run(
                     ) => {}
                 Event::Mouse(mouse) if code_hover.contains(mouse.column, mouse.row) => {}
                 Event::FocusLost => {
+                    if let Some(player) = &mut movie {
+                        player.suspend();
+                    }
                     code_hover.dismiss();
                     left_button_in_find = None;
                     search.popup.drag = None;
@@ -2313,6 +2338,7 @@ pub fn run(
                     if document.is_directory
                         || document.is_build_view
                         || document.parquet.is_some()
+                        || document.movie
                         || document.image.is_some()
                         || mdcat::gguf_view::ttt::matches(&document.path)
                         || !document.path.is_file()
@@ -2544,6 +2570,13 @@ pub fn run(
                             break;
                         }
                         go_back = true;
+                    }
+                    KeyCode::Char(' ' | 'm' | 'r') | KeyCode::Left | KeyCode::Right | KeyCode::Home
+                        if document.movie =>
+                    {
+                        if let Some(player) = &mut movie {
+                            player.key(key.code);
+                        }
                     }
                     KeyCode::Char('+' | '=' | '-')
                         if matches!(
@@ -3229,9 +3262,11 @@ pub fn run(
                         load(path, options)
                             .with_context(|| format!("Could not open link {target}"))?
                     };
-                    if open_directory_all {
-                        if let Some(view) = next.directory_view.as_mut() {
+                    if let Some(view) = next.directory_view.as_mut() {
+                        if open_directory_all {
                             view.show_all()?;
+                        } else if let Some(parent) = &document.directory_view {
+                            view.inherit_filter(parent)?;
                         }
                     }
                     if source_link {
@@ -5846,7 +5881,7 @@ fn render_document_with_selection_metadata(
     if let Some(tensor) = &document.tensor {
         return Ok((tensor.render(settings.theme.is_dark), Vec::new()));
     }
-    if document.image.is_some() || document.parquet.is_some() {
+    if document.movie || document.image.is_some() || document.parquet.is_some() {
         return Ok((Text::default(), Vec::new()));
     }
     if let Some(directory) = document.directory_view.as_ref() {

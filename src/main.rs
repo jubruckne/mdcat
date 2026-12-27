@@ -48,6 +48,7 @@ mod history_view;
 mod image_view;
 mod json_view;
 mod link_tree;
+mod movie;
 mod navigation;
 mod picker;
 mod query;

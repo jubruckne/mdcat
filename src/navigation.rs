@@ -27,6 +27,7 @@ pub struct Document {
     pub tensor: Option<crate::tensor_view::TensorView>,
     pub suspended_source: Option<Box<crate::source_highlight::SuspendedSource>>,
     pub original_view: Option<(Box<Document>, usize, Option<String>)>,
+    pub movie: bool,
     pub image: Option<crate::image_view::ImageSource>,
     pub is_directory: bool,
     pub is_build_view: bool,
@@ -160,7 +161,7 @@ impl Document {
             Self::load(path, options)?
         };
         if line.is_some() {
-            if document.is_directory || document.is_build_view || document.image.is_some() || document.hex.is_some() {
+            if document.is_directory || document.is_build_view || document.movie || document.image.is_some() || document.hex.is_some() {
                 bail!("Source line references require a text file");
             }
             document.show_source(options);
@@ -236,6 +237,11 @@ impl Document {
             doc.parquet = Some(Box::new(view));
             return Ok(doc);
         }
+        if crate::movie::matches(&path) {
+            let mut document = Self::generated_markdown(path, String::new(), false, false)?;
+            document.movie = true;
+            return Ok(document);
+        }
         if mdcat::is_image_path(&path) {
             let image = image::ImageReader::open(&path)
                 .with_context(|| format!("Failed to open {}", path.display()))?
@@ -270,6 +276,7 @@ impl Document {
                 hex: None,
                 parquet: None,
                 disassembly: None,
+                movie: false,
                 image: Some(crate::image_view::ImageSource::Raster(image)),
                 is_directory: false,
                 is_build_view: false,
@@ -434,6 +441,7 @@ impl Document {
             hex: None,
             parquet: None,
             disassembly: None,
+            movie: false,
             image: None,
             is_directory: false,
             is_build_view: false,
@@ -695,6 +703,7 @@ impl Document {
             hex: None,
             parquet: None,
             disassembly: None,
+            movie: false,
             image: None,
             is_directory,
             is_build_view,
@@ -744,10 +753,10 @@ impl Document {
         let (root, path) = if self.is_directory {
             self.directory_view
                 .as_ref()
+                .and_then(crate::directory_view::DirectoryView::git_scope)
                 .context("No Git repository for this directory")?
-                .git_scope()
         } else {
-            if self.image.is_some() || self.hex.is_some() || !self.path.is_file() {
+            if self.movie || self.image.is_some() || self.hex.is_some() || !self.path.is_file() {
                 bail!("History requires a tracked text file or a Git directory");
             }
             (
@@ -803,7 +812,7 @@ impl Document {
     }
 
     pub fn open_blame(&self) -> Result<Self> {
-        if self.is_directory || self.is_build_view || self.image.is_some() || self.hex.is_some() || !self.path.is_file() {
+        if self.is_directory || self.is_build_view || self.movie || self.image.is_some() || self.hex.is_some() || !self.path.is_file() {
             bail!("Git blame requires a tracked text file");
         }
         let root = self
@@ -836,6 +845,7 @@ impl Document {
             tensor: None,
             suspended_source: None,
             original_view: None,
+            movie: false,
             image: None,
             is_directory: false,
             is_build_view: false,
@@ -967,6 +977,7 @@ impl Document {
             hex: None,
             parquet: None,
             disassembly: None,
+            movie: false,
             image: None,
             is_directory: false,
             is_build_view: false,

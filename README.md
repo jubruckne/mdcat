@@ -105,23 +105,27 @@ On narrow terminals the list fills the window, with Enter opening the diff.
 Ctrl+H, q, or Escape returns to the original file view and scroll position.
 Ctrl+B and Ctrl+H can switch directly between blame and history in the same window.
 
-In a Git repository, `mdcat --browse` (equivalent to `mdcat --browse .`) shows a directory list on the left and a
-side-by-side diff preview on the right. Select with Up/Down or a click; Enter opens
+`mdcat --browse` (equivalent to `mdcat --browse .`) shows a directory list on the left
+and a preview on the right. Text previews show up to 768 KiB. In Git repositories,
+changed files also have side-by-side diffs. Select with Up/Down or a click; Enter opens
 the selected file or directory normally. `f` cycles all files, changed files, and grep results (after a search);
 the changed view retains the directory structure and includes deleted files.
 Ctrl+G prompts for a ripgrep regular expression within the current directory and updates
 results as you type. Escape restores the previous view. Matching files and their parent
 directories appear on the left; all results appear on the right until a file or directory
 is selected. Press `a` or click the selected row again to show all results. Click a file heading or line number to open the file or jump to that line. Enter opens the selected file or directory. `r` reruns the search.
-Directories with changes open in changed-paths mode automatically; clean directories
-open with all files. Background polling refreshes every two seconds; `r` refreshes
+When opened directly, directories with changes start in changed-paths mode and clean
+directories show all files. Opening a subdirectory keeps the current `f` mode and
+scopes any active grep search to that subdirectory. Background polling refreshes every two seconds; `r` refreshes
 immediately. Refreshing preserves your current filter, selected file, and preview
 scroll position when the selected file remains available.
 Directory polling and redraws pause while the terminal reports the tab as unfocused,
 and resume immediately on focus. Unchanged polls do not redraw the view.
 Files that newly appear or change during polling get a yellow dot for one minute
 after the marker is first drawn.
-The preview always compares HEAD → working tree, showing staged and unstaged
+Raster images and SVGs fit the preview pane. Enter opens the image viewer, and
+`d` opens the Git diff for a changed image.
+The diff preview compares HEAD → working tree, showing staged and unstaged
 changes together. Untracked files preview as additions;
 clean files preview their contents. Enter on a deleted file opens its diff.
 The diff's filename, comparison label, and change summary stay pinned while scrolling.
@@ -131,7 +135,14 @@ Page Up/Down scroll the preview. Each pane has a scrollbar that supports
 clicking and dragging when it overflows. `d` opens the current diff at full width;
 `r` refreshes status. Returning from a file also refreshes the directory view.
 Narrow windows show the file list alone; Enter opens files and `d` opens diffs.
-Directories outside Git repositories retain the ordinary directory browser.
+Outside Git repositories, `f` cycles between all files and grep results after a search.
+
+Open a local MP4 with `mdcat clip.mp4` or press Enter on its silent directory
+preview to play it with sound. Space pauses, resumes, or replays at the end.
+Left/Right seek five seconds, `m` toggles mute, `r` restarts, and `q` closes.
+Playback pauses while the terminal reports loss of focus. Install `ffmpeg` and
+`ffprobe` on PATH. Audio uses FFmpeg’s AudioToolbox output on macOS and PulseAudio
+elsewhere. If audio is unavailable the video plays silently.
 
 Open a web page with `mdcat https://news.ycombinator.com/news`, or paste an HTTP(S) URL
 into the viewer. Click a link, or press Tab, type part of its text or URL, and press Enter.

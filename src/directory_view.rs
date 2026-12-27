@@ -1,4 +1,4 @@
-//! Directory browser with scoped Git status and a shared side-by-side diff preview.
+//! Directory browser with file previews and optional Git status and diffs.
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -18,6 +18,7 @@ use std::{
 };
 
 use crate::git_directory::{self, git};
+use crate::image_view::{ImageSource, ImageView};
 
 const DIFF_PREVIEW_FILE_LIMIT: u64 = 768 * 1024;
 
@@ -41,9 +42,37 @@ pub enum Action {
 }
 enum Preview {
     Unchanged,
+    Image(Box<ImagePreview>),
+    Movie,
     Diff(crate::diff_view::DiffView),
     Text(Text<'static>),
 }
+struct ImagePreview {
+    source: ImageSource,
+    view: RefCell<ImageView>,
+}
+
+impl ImagePreview {
+    fn load(path: &Path) -> Result<Self> {
+        let source = if mdcat::is_svg_path(path) {
+            // Merely moving the cursor should never load external SVG resources.
+            ImageSource::Svg(pulldown_cmark_mdcat::resources::SvgImage::from_web_data(
+                &std::fs::read(path)?,
+            )?)
+        } else {
+            ImageSource::Raster(
+                image::ImageReader::open(path)?
+                    .with_guessed_format()?
+                    .decode()?,
+            )
+        };
+        Ok(Self {
+            source,
+            view: RefCell::new(ImageView::new(path.to_owned())),
+        })
+    }
+}
+
 #[derive(Clone)]
 struct GrepLink {
     path: PathBuf,
@@ -65,6 +94,7 @@ pub struct GrepSnapshot {
 pub struct DirectoryView {
     directory: PathBuf,
     root: PathBuf,
+    in_git: bool,
     head: Option<Vec<u8>>,
     preview_stamp: Option<(u64, Option<std::time::SystemTime>)>,
     changes: BTreeMap<PathBuf, Change>,
@@ -164,12 +194,16 @@ impl DirectoryView {
             .arg("-C")
             .arg(&directory)
             .args(["rev-parse", "--show-toplevel"])
-            .output()?;
-        anyhow::ensure!(out.status.success(), "No Git repository for this directory");
-        let root = path_bytes(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout));
+            .output()
+            .ok()
+            .filter(|out| out.status.success());
+        let root = out
+            .as_ref()
+            .map(|out| path_bytes(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout)));
         let mut view = Self {
+            in_git: root.is_some(),
+            root: root.unwrap_or_else(|| directory.clone()),
             directory,
-            root,
             head: None,
             preview_stamp: None,
             changes: BTreeMap::new(),
@@ -208,9 +242,31 @@ impl DirectoryView {
         view.load_preview()?;
         Ok(view)
     }
+    pub fn inherit_filter(&mut self, parent: &Self) -> Result<()> {
+        if let Some(query) = &parent.grep_query {
+            return self.search_grep(query);
+        }
+        // Keep grep in the f cycle without searching again on each descent.
+        self.last_grep.clone_from(&parent.last_grep);
+        self.grep_files = parent
+            .grep_files
+            .iter()
+            .filter(|path| path.starts_with(&self.directory))
+            .cloned()
+            .collect();
+        if !self.in_git || self.changed_only == parent.changed_only {
+            return Ok(());
+        }
+        self.set_file_filter(parent.changed_only)
+    }
+
     pub fn show_all(&mut self) -> Result<()> {
+        self.set_file_filter(false)
+    }
+
+    fn set_file_filter(&mut self, changed_only: bool) -> Result<()> {
         self.pending_refresh = None;
-        self.changed_only = false;
+        self.changed_only = changed_only;
         self.grep_query = None;
         self.grep_all = false;
         self.rebuild()?;
@@ -380,6 +436,7 @@ impl DirectoryView {
             let mut snapshot = Self {
                 directory: self.directory.clone(),
                 root: self.root.clone(),
+                in_git: self.in_git,
                 head: self.head.clone(),
                 preview_stamp: self.preview_stamp,
                 changes: self.changes.clone(),
@@ -487,6 +544,9 @@ impl DirectoryView {
     }
 
     fn read_changes(&mut self) -> Result<()> {
+        if !self.in_git {
+            return Ok(());
+        }
         let relative = self.directory.strip_prefix(&self.root)?;
         let path = if relative.as_os_str().is_empty() {
             PathBuf::from(".")
@@ -916,13 +976,32 @@ impl DirectoryView {
             return Ok(());
         }
         let Some(entry) = self.entries.get(self.cursor) else {
-            self.preview = Preview::Text(Text::from("No files in this filter."));
+            self.preview = Preview::Text(Text::from(if self.changed_only {
+                "No changed files. Press f to switch filters."
+            } else {
+                "Empty directory."
+            }));
             return Ok(());
         };
         let path = &entry.path;
+        if !entry.directory && crate::movie::matches(path) && path.is_file() {
+            self.preview = Preview::Movie;
+            return Ok(());
+        }
+        if !entry.directory
+            && (mdcat::is_image_path(path) || mdcat::is_svg_path(path))
+            && path.is_file()
+        {
+            if let Ok(image) = ImagePreview::load(path) {
+                self.preview = Preview::Image(Box::new(image));
+                return Ok(());
+            }
+        }
         let omitted = self.oversized_files(path)?;
         let omitted_files = omitted.len();
-        let patch = if entry.directory {
+        let patch = if !self.in_git {
+            String::new()
+        } else if entry.directory {
             self.directory_patch(path, &omitted)?
         } else if omitted_files == 0 {
             self.file_patch(path)?
@@ -957,12 +1036,17 @@ impl DirectoryView {
                 "{}/",
                 clean(&path.strip_prefix(&self.directory)?.to_string_lossy())
             );
-            let detail = notice
-                .as_deref()
-                .unwrap_or("No file changes in HEAD → working tree.");
-            self.preview = Preview::Text(Text::from(format!(
-                "{heading}\n\n{detail}\nEnter to browse this directory."
-            )));
+            let mut text = format!("{heading}\n\n");
+            if self.in_git {
+                text.push_str(
+                    notice
+                        .as_deref()
+                        .unwrap_or("No file changes in HEAD → working tree."),
+                );
+                text.push('\n');
+            }
+            text.push_str("Enter to browse this directory.");
+            self.preview = Preview::Text(Text::from(text));
         } else if let Some(notice) = notice {
             let relative = path.strip_prefix(&self.root)?;
             let heading = clean(&relative.to_string_lossy());
@@ -970,7 +1054,7 @@ impl DirectoryView {
         } else {
             let relative = path.strip_prefix(&self.root)?;
             let contents = if path.is_file() {
-                match String::from_utf8(std::fs::read(path)?) {
+                match read_preview_text(path) {
                     Ok(text) if !text.contains('\0') => text
                         .lines()
                         .enumerate()
@@ -983,22 +1067,34 @@ impl DirectoryView {
                         })
                         .collect::<Vec<_>>()
                         .join("\n"),
+                    Err(error) if error.kind() != std::io::ErrorKind::InvalidData => {
+                        format!("Preview unavailable. {error}")
+                    }
                     _ => "Binary file. Enter to open.".into(),
                 }
-            } else {
+            } else if self.changes.contains_key(path) {
                 "File is deleted.".into()
+            } else {
+                "Preview unavailable.".into()
             };
-            self.preview = Preview::Text(Text::from(format!(
-                "{} · No changes in {}\n\n{contents}",
-                clean(&relative.to_string_lossy()),
-                "HEAD → working tree"
-            )));
+            let mut heading = clean(&relative.to_string_lossy());
+            if self.in_git {
+                heading.push_str(" · No changes in HEAD → working tree");
+            }
+            self.preview = Preview::Text(Text::from(format!("{heading}\n\n{contents}")));
         }
         Ok(())
     }
 
+    fn changed_media(&self) -> bool {
+        matches!(self.preview, Preview::Image(_) | Preview::Movie)
+            && self
+                .selected_path()
+                .is_some_and(|path| self.changes.contains_key(path))
+    }
+
     pub fn comparison_patch(&self) -> Result<String> {
-        if self.omitted_files == 0 {
+        if self.omitted_files == 0 && !self.changed_media() {
             return Ok(self.patch.to_string());
         }
         let entry = self
@@ -1108,12 +1204,14 @@ impl DirectoryView {
         }
         match code {
             KeyCode::Enter => return Ok(self.open()),
-            KeyCode::Char('d') => {
-                return Ok(if self.patch.is_empty() && self.omitted_files == 0 {
-                    self.open()
-                } else {
-                    Action::Preview
-                })
+            KeyCode::Char('d') if self.in_git => {
+                return Ok(
+                    if self.patch.is_empty() && self.omitted_files == 0 && !self.changed_media() {
+                        self.open()
+                    } else {
+                        Action::Preview
+                    },
+                )
             }
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Backspace => return Ok(Action::Close),
             KeyCode::Char('f') => {
@@ -1121,7 +1219,7 @@ impl DirectoryView {
                     self.grep_query = None;
                     self.grep_all = false;
                     self.changed_only = false;
-                } else if !self.changed_only {
+                } else if self.in_git && !self.changed_only {
                     self.changed_only = true;
                 } else if !self.last_grep.is_empty() {
                     self.grep_query = Some(self.last_grep.clone());
@@ -1431,50 +1529,47 @@ impl DirectoryView {
         }
         Ok(Action::None)
     }
-    pub(crate) fn git_scope(&self) -> (&Path, &Path) {
-        (&self.root, &self.directory)
+    pub(crate) fn git_scope(&self) -> Option<(&Path, &Path)> {
+        self.in_git.then_some((&self.root, &self.directory))
     }
 
     pub fn footer(&self) -> Line<'static> {
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        Line::from(vec![
-            Span::raw(" Ctrl+H: history · f: "),
-            Span::styled(
-                "all",
-                if self.changed_only || self.grep_query.is_some() {
-                    Style::default()
+        let mut spans = Vec::new();
+        if self.in_git {
+            spans.push(Span::raw(" Ctrl+H: history ·"));
+        }
+        if self.in_git || !self.last_grep.is_empty() {
+            spans.push(Span::raw(" f: "));
+            let active = |selected| if selected { bold } else { Style::default() };
+            let grep = self.grep_query.is_some();
+            spans.push(Span::styled("all", active(!self.changed_only && !grep)));
+            if self.in_git {
+                spans.push(Span::raw("/"));
+                spans.push(Span::styled("changed", active(self.changed_only && !grep)));
+            }
+            spans.push(Span::raw("/"));
+            spans.push(Span::styled("grep", active(grep)));
+            spans.push(Span::raw(" ·"));
+        }
+        spans.push(Span::raw(
+            if self.selected_directory().is_some() && !self.patch.is_empty() {
+                " Tab: focus diff · e/c: expand/collapse all · d: open diff "
+            } else if matches!(self.preview, Preview::Movie) {
+                if self.changed_media() {
+                    " Silent preview · Enter: play · d: open diff "
                 } else {
-                    bold
-                },
-            ),
-            Span::raw("/"),
-            Span::styled(
-                "changed",
-                if self.changed_only && self.grep_query.is_none() {
-                    bold
-                } else {
-                    Style::default()
-                },
-            ),
-            Span::raw("/"),
-            Span::styled(
-                "grep",
-                if self.grep_query.is_some() {
-                    bold
-                } else {
-                    Style::default()
-                },
-            ),
-            Span::raw(
-                if self.selected_directory().is_some() && !self.patch.is_empty() {
-                    " · Tab: focus diff · e/c: expand/collapse all · d: open diff "
-                } else if self.omitted_files > 0 {
-                    " · d: open diff "
-                } else {
-                    " · Ctrl+G: grep · a: all results · r: refresh "
-                },
-            ),
-        ])
+                    " Silent preview · Enter: play "
+                }
+            } else if self.omitted_files > 0 || self.changed_media() {
+                " d: open diff "
+            } else if self.grep_query.is_some() {
+                " Ctrl+G: grep · a: all results · r: refresh "
+            } else {
+                " Ctrl+G: grep · r: refresh "
+            },
+        ));
+        Line::from(spans)
     }
     #[cfg(test)]
     pub fn render(&self, width: usize, dark: bool) -> Text<'static> {
@@ -1493,6 +1588,7 @@ impl DirectoryView {
         let right = width.saturating_sub(left + 2);
         let preview = if split {
             match &self.preview {
+                Preview::Image(_) | Preview::Movie => Text::default(),
                 Preview::Diff(diff) => diff.render_with_theme(right, dark, theme),
                 Preview::Text(text) => {
                     let mut text = text.clone();
@@ -1562,6 +1658,49 @@ impl DirectoryView {
         *self.selection_text.borrow_mut() = preview;
         Text::from(rows)
     }
+    fn preview_pane(area: Rect) -> Option<Rect> {
+        // ImageView applies the same outer padding as the directory text.
+        let width = usize::from(area.width.saturating_sub(4));
+        let offset = Self::list_width(width) + 2;
+        if offset >= width || area.height <= 2 {
+            return None;
+        }
+        let offset = offset as u16;
+        let pane = Rect::new(area.x + offset, area.y, area.width - offset, area.height);
+        Some(pane)
+    }
+
+    pub fn movie_preview(&self, area: Rect) -> Option<(&Path, Rect)> {
+        if !matches!(self.preview, Preview::Movie) {
+            return None;
+        }
+        Some((self.selected_path()?, Self::preview_pane(area)?))
+    }
+
+    fn image_preview(&self, area: Rect) -> Option<(&ImagePreview, Rect)> {
+        let Preview::Image(image) = &self.preview else {
+            return None;
+        };
+        Some((image, Self::preview_pane(area)?))
+    }
+
+    pub fn image_source(&self, area: Rect) -> Option<&ImageSource> {
+        self.image_preview(area).map(|(image, _)| &image.source)
+    }
+
+    pub fn draw_image(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        picker: &ratatui_image::picker::Picker,
+    ) {
+        if let Some((image, pane)) = self.image_preview(area) {
+            let mut view = image.view.borrow_mut();
+            view.layout(&image.source, picker, pane);
+            view.draw(frame, &image.source, picker, pane, 0);
+        }
+    }
+
     pub fn draw_decorations(&self, frame: &mut ratatui::Frame<'_>, area: Rect, no_colour: bool) {
         let width = usize::from(area.width.saturating_sub(4));
         let height = usize::from(area.height.saturating_sub(2));
@@ -1769,6 +1908,30 @@ fn clip(line: Line<'static>, width: usize) -> Line<'static> {
     }
     Line::from(spans)
 }
+// Browsing a folder can select very large logs or binary files automatically.
+fn read_preview_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(DIFF_PREVIEW_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() as u64 > DIFF_PREVIEW_FILE_LIMIT;
+    if truncated {
+        bytes.pop();
+        if let Err(error) = std::str::from_utf8(&bytes) {
+            if error.error_len().is_none() {
+                bytes.truncate(error.valid_up_to());
+            }
+        }
+    }
+    let mut text = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    if truncated {
+        text.push_str("\n… Preview truncated. Enter to open the full file.");
+    }
+    Ok(text)
+}
+
 fn addition(path: &Path, relative: &Path) -> Result<String> {
     let name = clean(&relative.to_string_lossy());
     let metadata = match std::fs::symlink_metadata(path) {
@@ -1841,6 +2004,156 @@ mod tests {
             .position(|e| e.path.ends_with(filename))
             .unwrap();
         view.load_preview().unwrap();
+    }
+
+    #[test]
+    fn images_fit_the_preview_pane_and_keep_open_and_diff_actions() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let assets = dir.path().join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        let png = assets.join("photo.PNG");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0]))
+            .save(&png)
+            .unwrap();
+        command(dir.path(), &["add", "assets"]);
+        command(dir.path(), &["commit", "-qm", "image"]);
+        let mut view = DirectoryView::load(&assets).unwrap();
+        let area = Rect::new(1, 2, 124, 10);
+        assert!(matches!(
+            view.image_source(area),
+            Some(ImageSource::Raster(_))
+        ));
+        assert!(view.image_source(Rect::new(0, 0, 80, 10)).is_none());
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(128, 14)).unwrap();
+        terminal
+            .draw(|frame| view.draw_image(frame, area, &picker))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(42, 3)].bg, Color::Reset);
+        assert_eq!(buffer[(43, 3)].bg, Color::Rgb(255, 0, 0));
+        assert_eq!(buffer[(43, 11)].bg, Color::Reset);
+        assert!(matches!(view.key(KeyCode::Enter).unwrap(), Action::Open(_)));
+
+        std::fs::write(
+            assets.join("icon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#,
+        ).unwrap();
+        view.refresh().unwrap();
+        view.key(KeyCode::Char('f')).unwrap();
+        assert!(matches!(view.image_source(area), Some(ImageSource::Svg(_))));
+        assert!(matches!(
+            view.key(KeyCode::Char('d')).unwrap(),
+            Action::Preview
+        ));
+        assert!(view.comparison_patch().unwrap().contains("+<svg"));
+        std::fs::write(assets.join("icon.svg"), "broken").unwrap();
+        view.refresh().unwrap();
+        assert!(matches!(view.preview, Preview::Diff(_)));
+        std::fs::remove_file(png).unwrap();
+        view.refresh().unwrap();
+        select(&mut view, "photo.PNG");
+        assert!(matches!(view.preview, Preview::Diff(_)));
+    }
+
+    #[test]
+    fn child_directory_inherits_file_filter_and_scopes_grep() {
+        let (dir, _) = crate::git_links::tests::repository();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("clean.txt"), "clean").unwrap();
+        command(dir.path(), &["add", "nested"]);
+        command(dir.path(), &["commit", "-qm", "clean"]);
+        let mut parent = DirectoryView::load(dir.path()).unwrap();
+        parent.key(KeyCode::Char('f')).unwrap();
+        let mut child = DirectoryView::load(&nested).unwrap();
+        child.inherit_filter(&parent).unwrap();
+        assert!(child.changed_only && child.entries.is_empty());
+
+        std::fs::write(nested.join("new.txt"), "needle inside").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "needle outside").unwrap();
+        parent.refresh().unwrap();
+        parent.key(KeyCode::Char('f')).unwrap();
+        let mut child = DirectoryView::load(&nested).unwrap();
+        assert!(child.changed_only);
+        child.inherit_filter(&parent).unwrap();
+        assert!(!child.changed_only);
+        assert_eq!(child.entries.len(), 2);
+
+        parent.search_grep("needle").unwrap();
+        let mut child = DirectoryView::load(&nested).unwrap();
+        child.inherit_filter(&parent).unwrap();
+        assert_eq!(child.grep_query.as_deref(), Some("needle"));
+        assert_eq!(child.entries.len(), 1);
+        assert!(child
+            .render(120, true)
+            .to_string()
+            .contains("needle inside"));
+
+        parent.key(KeyCode::Char('f')).unwrap();
+        let mut child = DirectoryView::load(&nested).unwrap();
+        child.inherit_filter(&parent).unwrap();
+        child.key(KeyCode::Char('f')).unwrap();
+        child.key(KeyCode::Char('f')).unwrap();
+        assert_eq!(child.grep_query.as_deref(), Some("needle"));
+        assert_eq!(child.grep_files.len(), 1);
+        assert!(child.entries[0].path.ends_with("new.txt"));
+    }
+
+    #[test]
+    fn non_git_document_previews_files_and_cycles_only_all_and_grep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("note.txt"), "hello preview").unwrap();
+        image::RgbImage::new(4, 4)
+            .save(root.join("pic.png"))
+            .unwrap();
+        let mut document =
+            crate::navigation::Document::load(root.to_owned(), Default::default()).unwrap();
+        assert!(document.open_history().is_err());
+        let view = document.directory_view.as_mut().unwrap();
+        assert!(view.git_scope().is_none());
+        assert!(!view.footer().to_string().contains("history"));
+        assert!(!view.footer().to_string().contains("changed"));
+        assert!(!view.render(120, true).to_string().contains("HEAD"));
+        select(view, "note.txt");
+        let text = view.render(120, true).to_string();
+        assert!(text.contains("hello preview"));
+        assert!(!text.contains("HEAD"));
+        assert!(matches!(
+            view.key(KeyCode::Char('d')).unwrap(),
+            Action::None
+        ));
+        view.key(KeyCode::Char('f')).unwrap();
+        assert_eq!(view.entries.len(), 3);
+        select(view, "pic.png");
+        assert!(matches!(view.preview, Preview::Image(_)));
+        assert!(matches!(view.key(KeyCode::Enter).unwrap(), Action::Open(_)));
+        view.search_grep("hello").unwrap();
+        assert_eq!(view.entries.len(), 1);
+        view.key(KeyCode::Char('f')).unwrap();
+        assert_eq!(view.entries.len(), 3);
+        view.key(KeyCode::Char('f')).unwrap();
+        assert_eq!(view.grep_query.as_deref(), Some("hello"));
+        view.show_all().unwrap();
+        select(view, "note.txt");
+        std::fs::write(root.join("note.txt"), "updated").unwrap();
+        view.refresh().unwrap();
+        assert!(view.render(120, true).to_string().contains("updated"));
+    }
+
+    #[test]
+    fn large_text_preview_stops_at_a_character_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut text = "a".repeat(DIFF_PREVIEW_FILE_LIMIT as usize - 1);
+        text.push_str("€end");
+        std::fs::write(&path, text).unwrap();
+        let preview = read_preview_text(&path).unwrap();
+        assert!(preview.contains("Preview truncated"));
+        assert!(!preview.contains("end"));
     }
 
     #[test]

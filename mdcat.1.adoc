@@ -196,18 +196,23 @@ In this case remote images render as hyperlinks.
     Narrow windows show the list alone. Ctrl+H, q, or Escape restores the original
     file view and scroll position. Ctrl+B and Ctrl+H switch directly between blame
     and history without opening another window.
-    In a Git repository, directory browsing shows files on the left and a
-    side-by-side diff preview on the right. Up/Down or click selects; Enter opens
-    files and directories. f toggles all/changed paths, retaining directory structure
-    and deleted files. Directories with changes start in changed-paths mode;
-    clean directories show all files. Refreshing preserves the chosen filter.
-    Previews always compare HEAD to working tree, showing
+    Directory browsing shows files on the left and a preview on the right.
+    Text previews show up to 768 KiB. Raster images and SVGs fit the preview pane.
+    Up/Down or click selects a file or directory. Enter opens it.
+    f cycles through all files, changed paths (in Git), and grep results (after a search).
+    Opening a subdirectory keeps the filter and scopes the search to that directory.
+    Git directories opened directly start in changed-paths mode if there are changes.
+    Refreshing preserves the chosen filter.
+    Git diff previews compare HEAD to working tree, showing
     staged and unstaged changes together. Untracked files preview as additions;
     clean files preview their contents. Enter on deleted files opens their diff.
     Tab or Left/Right switches focus; arrows and the wheel scroll the focused pane.
     Page Up/Down scrolls the preview. d opens a full-width diff; r refreshes status.
     Returning from a file refreshes the listing. Narrow windows show only the list;
-    Enter opens files and d opens diffs. Non-Git directories use ordinary browsing.
+    Enter opens files and d opens diffs.
+    Local MP4 files preview silently. Enter opens playback with sound.
+    Space pauses, resumes, or replays. Left/Right seek five seconds, m toggles
+    mute, r restarts, and q closes. Playback uses ffmpeg and ffprobe on PATH.
     The initial file argument accepts a positive, one-based :line suffix, for example
     mdcat --browse src/metal_compile_options.mm:22. This opens the original source
     at the requested line; a line beyond the file's end jumps to its last line.
